@@ -66,8 +66,8 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    STARTUPINFOEXW, STARTUPINFOW,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`: the profile exists from an earlier run.
@@ -376,7 +376,7 @@ fn launch(
         },
         lpAttributeList: null_mut(),
     };
-    let flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+    let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
     if let Isolation::AppContainer(caps) = iso {
         let mut list = AttrList::new(1)?;
         // SAFETY: the list is initialised for one attribute; `caps` outlives the process
@@ -397,6 +397,7 @@ fn launch(
         }
         si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         si.lpAttributeList = list.ptr();
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
         attrs = Some(list);
     }
     let mut pi = PROCESS_INFORMATION::default();
