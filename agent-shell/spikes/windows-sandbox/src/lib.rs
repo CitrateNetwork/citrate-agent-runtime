@@ -18,6 +18,10 @@
 //! A future egress proxy channel is prototyped as a named pipe ([`PipeRelay`]) whose security
 //! descriptor grants the container SID read and write and carries a Low mandatory label, so a
 //! sandboxed process can reach it although it has no network.
+//!
+//! An AppContainer child never inherits the parent's environment: it gets only the variables
+//! in [`CONTAINER_ENV`] plus the caller's overrides, so a token in the developer's shell does
+//! not cross the sandbox boundary. The control and Low-integrity launches inherit everything.
 #![cfg(windows)]
 
 use std::ffi::{c_void, OsStr};
@@ -26,12 +30,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -71,9 +77,25 @@ use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW, STARTUPINFOW,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`: the profile exists from an earlier run.
 const HRESULT_ALREADY_EXISTS: i32 = 0x800700B7_u32 as i32;
+
+/// The only parent variables an AppContainer child receives (names compared ignoring case):
+/// what Windows programs need to start, none of which holds a credential. Everything else,
+/// API tokens included, is dropped; callers add what a session needs as overrides.
+pub const CONTAINER_ENV: &[&str] = &[
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "PATH",
+    "PATHEXT",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
 
 /// Exit code given to a process ended because its run timed out.
 const TIMED_OUT_EXIT_CODE: u32 = 1;
@@ -220,8 +242,8 @@ impl AppContainer {
         self.run_with_env(exe, args, cwd, &[], timeout)
     }
 
-    /// [`AppContainer::run`] with these variables set (or replaced, ignoring case) in the
-    /// inherited environment, for example a scratch `HOME` inside a granted folder.
+    /// [`AppContainer::run`] with these variables added to (or replacing, ignoring case) the
+    /// [`CONTAINER_ENV`] allowlist, for example a scratch `HOME` inside a granted folder.
     pub fn run_with_env(
         &self,
         exe: &Path,
@@ -384,7 +406,11 @@ fn launch(
     iso: Isolation<'_>,
 ) -> io::Result<u32> {
     let app = wide(exe.as_os_str());
-    let block = (!env.is_empty()).then(|| env_block(env));
+    let block = match iso {
+        // Never the parent's environment inside the container, even with no overrides.
+        Isolation::AppContainer(_) => Some(env_block(Some(CONTAINER_ENV), env)),
+        _ => (!env.is_empty()).then(|| env_block(None, env)),
+    };
     let env_ptr: *const c_void = block.as_ref().map_or(null(), |b| b.as_ptr().cast());
     let mut cmdline = command_line(exe.as_os_str(), args);
     let dir = wide(cwd.as_os_str());
@@ -556,12 +582,14 @@ fn token_is_app_container(process: HANDLE) -> io::Result<bool> {
     Ok(is_ac != 0)
 }
 
-/// A Unicode environment block: the inherited variables with `overrides` applied (names
-/// compared ignoring ASCII case, as Windows does), sorted, double-NUL terminated.
-fn env_block(overrides: &[(&OsStr, &OsStr)]) -> Vec<u16> {
+/// A Unicode environment block: the parent's variables (all of them, or only those named in
+/// `allow`) with `overrides` applied (names compared ignoring ASCII case, as Windows does),
+/// sorted, double-NUL terminated.
+fn env_block(allow: Option<&[&str]>, overrides: &[(&OsStr, &OsStr)]) -> Vec<u16> {
     let key = |k: &OsStr| k.to_string_lossy().to_ascii_uppercase();
+    let allowed = |k: &OsStr| allow.is_none_or(|a| a.iter().any(|n| key(OsStr::new(n)) == key(k)));
     let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(k, _)| !overrides.iter().any(|(o, _)| key(o) == key(k)))
+        .filter(|(k, _)| allowed(k) && !overrides.iter().any(|(o, _)| key(o) == key(k)))
         .collect();
     vars.extend(
         overrides
@@ -680,21 +708,63 @@ impl PipeRelay {
         &self.name
     }
 
-    /// Serve one client on a thread: read 4 bytes, answer `pong`, return what was read.
-    pub fn serve_once(self) -> JoinHandle<io::Result<Vec<u8>>> {
+    /// Serve one client on a thread: read 4 bytes, answer `pong`, return what was read. The
+    /// wait is bounded: if no client connects, or a client stops before sending 4 bytes, within
+    /// `timeout`, the pending pipe I/O is cancelled and the thread returns an error.
+    pub fn serve_once(self, timeout: Duration) -> io::Result<JoinHandle<io::Result<Vec<u8>>>> {
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let server = std::thread::spawn(move || {
+            let r = self.serve();
+            server_done.store(true, Ordering::SeqCst);
+            r
+        });
+        // The watchdog owns its own handle to the server thread, so it never touches a handle
+        // the caller may close by joining.
+        let mut dup: HANDLE = null_mut();
+        // SAFETY: the source handle is the live server thread's; `dup` is checked.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                server.as_raw_handle() as HANDLE,
+                GetCurrentProcess(),
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup` is a fresh handle owned only by the watchdog.
+        let dup = unsafe { OwnedHandle::from_raw_handle(dup as RawHandle) };
+        let deadline = Instant::now() + timeout;
         std::thread::spawn(move || {
-            // SAFETY: the pipe handle is valid; synchronous (no OVERLAPPED).
-            let ok = unsafe { ConnectNamedPipe(self.handle.as_raw_handle() as HANDLE, null_mut()) };
-            // SAFETY: reads the calling thread's last error.
-            if ok == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-                return Err(io::Error::last_os_error());
+            while !done.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    // SAFETY: `dup` is a valid thread handle; cancelling I/O the thread is not
+                    // waiting on is harmless, so this repeats until the thread has returned.
+                    unsafe { CancelSynchronousIo(dup.as_raw_handle() as HANDLE) };
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            let mut file = std::fs::File::from(self.handle);
-            let mut got = [0u8; 4];
-            file.read_exact(&mut got)?;
-            file.write_all(b"pong")?;
-            Ok(got.to_vec())
-        })
+        });
+        Ok(server)
+    }
+
+    fn serve(self) -> io::Result<Vec<u8>> {
+        // SAFETY: the pipe handle is valid; synchronous (no OVERLAPPED).
+        let ok = unsafe { ConnectNamedPipe(self.handle.as_raw_handle() as HANDLE, null_mut()) };
+        // SAFETY: reads the calling thread's last error.
+        if ok == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+            return Err(io::Error::last_os_error());
+        }
+        let mut file = std::fs::File::from(self.handle);
+        let mut got = [0u8; 4];
+        file.read_exact(&mut got)?;
+        file.write_all(b"pong")?;
+        Ok(got.to_vec())
     }
 }
 
@@ -766,7 +836,7 @@ mod tests {
 
     #[test]
     fn env_block_replaces_ignoring_case_and_is_double_nul_terminated() {
-        let b = env_block(&[(OsStr::new("home"), OsStr::new(r"C:\scratch"))]);
+        let b = env_block(None, &[(OsStr::new("home"), OsStr::new(r"C:\scratch"))]);
         assert_eq!(&b[b.len() - 2..], &[0, 0]);
         let text = String::from_utf16_lossy(&b);
         let homes: Vec<&str> = text
@@ -774,6 +844,34 @@ mod tests {
             .filter(|e| e.to_ascii_uppercase().starts_with("HOME="))
             .collect();
         assert_eq!(homes, vec![r"home=C:\scratch"]);
+    }
+
+    #[test]
+    fn container_env_block_keeps_only_the_allowlist_and_overrides() {
+        std::env::set_var("CITRATE_WSB_UNIT_SENTINEL", "secret-value");
+        let names = |b: Vec<u16>| -> Vec<String> {
+            String::from_utf16_lossy(&b)
+                .split('\0')
+                .filter_map(|e| e.split_once('=').map(|(k, _)| k.to_ascii_uppercase()))
+                .collect()
+        };
+        let all = names(env_block(None, &[]));
+        assert!(all.contains(&"CITRATE_WSB_UNIT_SENTINEL".to_string()));
+        let inside = names(env_block(
+            Some(CONTAINER_ENV),
+            &[(OsStr::new("HOME"), OsStr::new(r"C:\scratch"))],
+        ));
+        assert!(!inside.contains(&"CITRATE_WSB_UNIT_SENTINEL".to_string()));
+        assert!(inside.contains(&"HOME".to_string()));
+        assert!(inside.contains(&"SYSTEMROOT".to_string()));
+        let allow: Vec<String> = CONTAINER_ENV
+            .iter()
+            .map(|n| n.to_ascii_uppercase())
+            .collect();
+        assert!(
+            inside.iter().all(|k| k == "HOME" || allow.contains(k)),
+            "{inside:?}"
+        );
     }
 
     #[test]

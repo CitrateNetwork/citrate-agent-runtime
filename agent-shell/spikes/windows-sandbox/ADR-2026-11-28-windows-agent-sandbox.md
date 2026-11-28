@@ -1,7 +1,7 @@
 ---
 created: 2026-11-28
 branch: feat/v60-l2-wp11a-windows-spike
-author: Claude Opus 5.5 (L2-WP11a worker) for Larry Klosowski
+author: Larry Klosowski
 status: proposed
 wp: L2-WP11a
 planset: v060
@@ -63,6 +63,15 @@ Machine: GitHub-hosted `windows-latest`, image `windows-2025-vs2026` version `20
 
 ## Measured results
 
+The table comes from the green runs above. A review round after them tightened the tests
+without changing a measured value: the container gets an allowlisted environment instead of the
+parent's; the network test drains the loopback control connection, checks that no connection
+from the sandbox was queued and that the listener still answers, and counts only `WSAEACCES` as a
+public-egress denial (an ordinary connectivity failure is reported as inconclusive, never as a
+denial); the toolchain test checks the exit code and the output file of each case recorded as
+working, with a fresh output per pass (Git stays a labelled diagnostic); the relay's wait is
+bounded. The run that checks these is linked in the PR.
+
 | Probe | Control (caller's token) | A: AppContainer, no capabilities | B: Low integrity |
 |---|---|---|---|
 | Write a file in the granted worktree | 0 | **0** (allowed) | not measured |
@@ -107,14 +116,23 @@ Use **option A, AppContainer plus Job Object**, as the Windows backend (L2-WP11b
 
 1. One AppContainer profile per session, no capabilities. The container SID gets full access on
    the session worktree, the scratch HOME and the harness state folder, and read and execute on
-   the toolchain folders it needs. Nothing else is granted, so the member's profile, the wallet
-   vault, node data and Citrate app data are denied by the access check.
+   the toolchain folders it needs. Nothing else is granted by Citrate. That alone does **not**
+   prove the member's profile, the wallet vault, node data and Citrate app data are unreadable:
+   a normal AppContainer still reads any location whose existing ACL grants `ALL APPLICATION
+   PACKAGES` (the Node result above shows this for Program Files), and this spike measured
+   denial only for a sibling folder in a temporary directory. Denial of those locations is a
+   **requirement L2-WP11b must verify before the backend is enabled**: probe each of them
+   (member profile, wallet vault, node data, Citrate app data) under a standard Windows account,
+   check their ACLs for broad package grants, and evaluate LPAC (below) where one is found.
 2. The child is created suspended with the security-capabilities attribute, **verified before it
    is resumed** (fail closed: `TokenIsAppContainer`, and in the backend also that the token's
    AppContainer SID equals the session's, which the spike does not check), put in a Job Object with
    `KILL_ON_JOB_CLOSE`, then resumed. Its environment is scrubbed as the runner already does on
-   every system (the spike passes the runner's environment through), and it gets real standard
-   handles (finding 3). If profile creation, granting or verification fails,
+   every system. The spike already never passes the parent's environment into the container: it
+   gives an allowlist of start-up variables (`SystemRoot`, `windir`, `SystemDrive`, `ComSpec`,
+   `PATH`, `PATHEXT`, `OS`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`) plus explicit
+   overrides, checked with a sentinel variable with and without overrides. The child also gets
+   real standard handles (finding 3). If profile creation, granting or verification fails,
    detection reports the backend unavailable with the reason and `SandboxMode::Required` keeps
    refusing (today's behavior).
 3. The egress proxy channel on Windows is a **named pipe**, not loopback TCP: created with

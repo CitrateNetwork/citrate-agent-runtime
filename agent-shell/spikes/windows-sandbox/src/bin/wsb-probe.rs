@@ -9,10 +9,12 @@
 //!   packets were dropped, not refused);
 //! - [`NO_OS_CODE`] when it failed without an OS error code otherwise (an unexpected pipe
 //!   reply);
-//! - [`USAGE`] for a malformed command line.
+//! - [`USAGE`] for a malformed command line;
+//! - [`ABSENT`] when `env` finds no such variable.
 //!
 //! Operations: `write <file>`, `read <file>`, `connect <ip:port>` (5 s timeout),
-//! `pipe <\\.\pipe\name>` (send `ping`, expect `pong`), and `exec <log> <program> [args]`
+//! `pipe <\\.\pipe\name>` (send `ping`, expect `pong`), `env <NAME>` (is the variable set in
+//! the probe's environment), and `exec <log> <program> [args]`
 //! (run a program as the probe's own child, so with the same token, write its stdout and
 //! stderr to `<log>`, and exit with its exit code; if capturing fails, write why to `<log>`).
 
@@ -23,6 +25,7 @@ use std::time::Duration;
 const NO_OS_CODE: u32 = 0xE000_0001;
 const USAGE: u32 = 0xE000_0002;
 const TIMED_OUT: u32 = 0xE000_0003;
+const ABSENT: u32 = 0xE000_0004;
 
 fn code(e: &std::io::Error) -> u32 {
     match e.raw_os_error() {
@@ -41,6 +44,10 @@ fn run(args: &[String]) -> u32 {
         [op, target] if op == "read" => match std::fs::read(target) {
             Ok(_) => 0,
             Err(e) => code(&e),
+        },
+        [op, name] if op == "env" => match std::env::var_os(name) {
+            Some(_) => 0,
+            None => ABSENT,
         },
         [op, target] if op == "connect" => {
             let Ok(addr) = target.parse::<SocketAddr>() else {
