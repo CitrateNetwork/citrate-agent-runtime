@@ -26,6 +26,7 @@ pub mod capsule_sandbox;
 mod chain_routes;
 mod checkpoint_routes;
 pub mod decide;
+pub mod deploy_claims;
 pub mod deploy_guard;
 pub mod escalation;
 pub mod files;
@@ -324,6 +325,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/sessions/:id/events", get(session_events))
         .route("/sessions/:id/tool_results", post(tool_results))
         .route("/sessions/:id/stop", post(stop_session))
+        // #691: a member message for the running chat turn, taken at its next step boundary.
+        .route("/sessions/:id/steer", post(steer_session))
         .route("/sessions/:id/grants", post(replace_grants))
         .route("/sessions/:id/retrieval", get(session_retrieval))
         .route("/sessions/:id/shell/pending", get(shell_pending))
@@ -969,6 +972,7 @@ fn session_status(e: &sessions::SessionError) -> StatusCode {
         sessions::SessionError::TooMany => StatusCode::TOO_MANY_REQUESTS,
         sessions::SessionError::Invalid(_) => StatusCode::BAD_REQUEST,
         sessions::SessionError::NoGrants => StatusCode::CONFLICT,
+        sessions::SessionError::NotSteerable(_) => StatusCode::CONFLICT,
     }
 }
 
@@ -1060,6 +1064,14 @@ struct MessageReq {
     text: String,
 }
 
+/// #691: a steer names the run it was written for (the `runId` its send returned).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SteerReq {
+    run_id: String,
+    text: String,
+}
+
 async fn send_message(
     headers: HeaderMap,
     State(st): State<Arc<AppState>>,
@@ -1073,12 +1085,14 @@ async fn send_message(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let req: MessageReq = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    st.sessions
+    let run_id = st
+        .sessions
         .send(&id, req.text, st.dispatch.clone())
         .map_err(|e| session_status(&e))?;
+    // #691: the run's id; a steer for this turn must name it.
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "ok": true, "accepted": true })),
+        Json(serde_json::json!({ "ok": true, "accepted": true, "runId": run_id })),
     ))
 }
 
@@ -1123,6 +1137,47 @@ async fn tool_results(
     } else {
         // Nothing is waiting for that call (already answered, timed out, or never asked).
         Err(StatusCode::CONFLICT)
+    }
+}
+
+/// #691: `{ "runId": …, "text": … }` for the chat turn `runId` running in the session. 202 with how many messages
+/// wait for the next step; 409 when no running chat turn can take it (idle, a workflow, the turn
+/// has answered, its queue is full, or `runId` names a run that has ended), so the client sends
+/// it as a new message; 400 for an empty
+/// or too long message.
+async fn steer_session(
+    headers: HeaderMap,
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), JsonErr> {
+    let err = |c: StatusCode, m: String| (c, Json(serde_json::json!({ "error": m })));
+    if !authorized(&headers, &st.bearer) {
+        return Err(err(StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    if st.estop.is_stopped() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "emergency stop engaged".into(),
+        ));
+    }
+    let req: SteerReq = serde_json::from_slice(&body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("bad request: {e}")))?;
+    match st.sessions.steer(&id, &req.run_id, &req.text) {
+        Ok(waiting) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ok": true, "accepted": true, "waiting": waiting })),
+        )),
+        Err(e) => {
+            let msg = match &e {
+                sessions::SessionError::NotSteerable(m) | sessions::SessionError::Invalid(m) => {
+                    m.clone()
+                }
+                sessions::SessionError::NotFound => "no such session".into(),
+                _ => "refused".into(),
+            };
+            Err(err(session_status(&e), msg))
+        }
     }
 }
 
@@ -1539,7 +1594,7 @@ async fn toolchain_reports(
 /// app's Settings. Data source: the list `shell_run` was started with (the shipped
 /// `policy/auto_approve.toml`, or the file `CITRATE_HERMES_AUTO_APPROVE` names). `enabled` is
 /// false when shell_run or auto-approval is off; `conditions` are the checks every match must
-/// also pass.
+/// also pass. A rule with `opt_in: true` (V1) also needs the member's per-project opt-in.
 async fn auto_approve_list(
     headers: HeaderMap,
     State(st): State<Arc<AppState>>,
@@ -1555,6 +1610,7 @@ async fn auto_approve_list(
             "the OS sandbox is enforced (no network)",
             "the folder is inside one of the session's projects",
             "the run may write only that project",
+            "an opt-in rule (opt_in: true) runs only in a project the member turned it on for",
         ],
         "rules": list.map(|l| l.rules.clone()).unwrap_or_default(),
     })))
@@ -1860,11 +1916,26 @@ pub fn production_sessions() -> Arc<sessions::SessionManager> {
     production_sessions_with(None)
 }
 
+/// citrate-core D-11: why a cloud session (core's loopback model proxy) estimates and ranks
+/// lexically.
+pub const PROXIED_ENDPOINT_REASON: &str =
+    "the model is a cloud model reached through citrate-core's proxy, so tokens are estimated and tools are ranked lexically";
+
+/// The session's own chat endpoint is the local llama-server: loopback http, and not core's model
+/// proxy in front of a cloud model (`llm.proxied`).
+fn is_local_server(ep: &sessions::LlmEndpoint) -> bool {
+    !ep.proxied && retrieval_http::is_loopback_http(&ep.base_url)
+}
+
 /// HUP-S1.2: llama-server `/tokenize` for a loopback chat endpoint; any other endpoint (an https
-/// gateway) has no tokenizer the sidecar can reach, so its sessions estimate.
+/// gateway, or citrate-core's proxy for a cloud model) has no tokenizer the sidecar can reach, so
+/// its sessions estimate.
 pub fn production_tokenizer() -> sessions::TokenizerFactory {
     Arc::new(|ep: &sessions::LlmEndpoint| {
-        if retrieval_http::is_loopback_http(&ep.base_url) {
+        if ep.proxied {
+            return Err(PROXIED_ENDPOINT_REASON.into());
+        }
+        if is_local_server(ep) {
             Ok(Arc::new(retrieval_http::LlamaTokenizer::new(
                 &ep.base_url,
                 &ep.bearer,
@@ -1904,9 +1975,11 @@ pub fn production_embedder_with_key(
             Ok(Arc::new(retrieval_http::HttpEmbedder::new(url, &key))
                 as Arc<dyn citrate_agent_loop::retrieval::Embedder>)
         }
-        None if retrieval_http::is_loopback_http(&ep.base_url) => Ok(Arc::new(
-            retrieval_http::HttpEmbedder::new(&ep.base_url, &ep.bearer),
-        )
+        None if ep.proxied => Err(PROXIED_ENDPOINT_REASON.to_string()),
+        None if is_local_server(ep) => Ok(Arc::new(retrieval_http::HttpEmbedder::new(
+            &ep.base_url,
+            &ep.bearer,
+        ))
             as Arc<dyn citrate_agent_loop::retrieval::Embedder>),
         None => Err(format!(
             "no embedding endpoint: {} is not set and the model endpoint is not local",
@@ -2527,7 +2600,11 @@ mod anchor_records_route_tests;
 #[cfg(test)]
 mod anchor_route_tests;
 #[cfg(test)]
+mod branch_taint_tests;
+#[cfg(test)]
 mod capsule_sandbox_tests;
+#[cfg(test)]
+mod deploy_claims_tests;
 #[cfg(test)]
 mod grants_session_tests;
 #[cfg(test)]
@@ -2554,6 +2631,8 @@ mod sheets_session_tests;
 mod skills_lock_env_tests;
 #[cfg(test)]
 mod skills_session_tests;
+#[cfg(test)]
+mod steer_route_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

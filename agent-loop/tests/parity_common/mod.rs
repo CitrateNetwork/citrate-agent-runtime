@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 /// sha256 of `fixtures/parity-v1.json`. Changing the fixture means bumping this here AND in
 /// citrate-core `src/agent/parity/parity.test.ts`.
 pub const PARITY_V1_SHA256: &str =
-    "7e55227bf68e4dfb63d4850b83ff88edb0f813c8d2af9f66cee1bdcdad20c8ff";
+    "df5aa95a2598fe0bf9744ba4dc4e4237f9e7b4a46740bf7a32a13c86b61433d4";
 
 pub const FIXTURE_BYTES: &[u8] = include_bytes!("../fixtures/parity-v1.json");
 

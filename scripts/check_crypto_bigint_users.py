@@ -13,8 +13,10 @@ stops being true, in ANY tracked Cargo.lock (not only the root one):
    is stale: delete it, and this check with it);
 3. today is after EXPIRES (decide again; do not renew by reflex).
 
-EXPIRES is the owner-approved window (2027-01-31): the upstream curve stack
-(alloy / revm / openmls) does not move to the patched line before then.
+EXPIRES is the owner-approved 2026-10-26 window (2027-01-31), which core, chain, comms and
+homestead already carry; moved here from the pre-decision 2026-11-09 on 2026-11-16 (record:
+citrate-security audits/2026-11-16-crypto-bigint-0387-extension). The fix stays the 0.14 curve
+line (citrate-chain#379).
 
 Usage: check_crypto_bigint_users.py [--lock PATH]... [--self-test]
        (no --lock: every Cargo.lock tracked by git in this repository)
@@ -140,6 +142,8 @@ def _repo_case(files: dict[str, dict]) -> list[str]:
 
 
 def self_test() -> None:
+    # Dates derive from EXPIRES, so moving the window never leaves the self-test asserting a past
+    # expiry (the day itself still passes; the day after fails).
     ok_day = EXPIRES
     base = [("crypto-bigint", "0.5.5", []), ("elliptic-curve", "0.13.8", ["crypto-bigint"])]
     rsa_old = [("crypto-bigint", "0.5.5", []), ("rsa", "0.9.8", ["crypto-bigint"])]

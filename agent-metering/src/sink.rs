@@ -260,8 +260,10 @@ impl MeteringSink {
             }
             // Content-bearing or boundary-only events: nothing to count.
             Event::StepEnd { .. }
+            | Event::Steered { .. }
             | Event::AssistantDelta { .. }
             | Event::Final { .. }
+            | Event::AnswerCheck { .. }
             | Event::Error { .. } => {}
             Event::Verifier { .. } | Event::SelfReview { .. } | Event::Plan { .. } => {}
             // Usage reaches the record through the metered client (`record_usage`). Counting it
