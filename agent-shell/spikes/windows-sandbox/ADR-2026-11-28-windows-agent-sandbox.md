@@ -129,8 +129,10 @@ Use **option A, AppContainer plus Job Object**, as the Windows backend (L2-WP11b
    AppContainer SID equals the session's, which the spike does not check), put in a Job Object with
    `KILL_ON_JOB_CLOSE`, then resumed. Its environment is scrubbed as the runner already does on
    every system. The spike already never passes the parent's environment into the container: it
-   gives an allowlist of start-up variables (`SystemRoot`, `windir`, `SystemDrive`, `ComSpec`,
-   `PATH`, `PATHEXT`, `OS`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`) plus explicit
+   gives an allowlist of start-up variables (system names and folder paths: `SystemRoot`,
+   `windir`, `SystemDrive`, `ComSpec`, `PATH`, `PATHEXT`, `OS`, `NUMBER_OF_PROCESSORS`,
+   `PROCESSOR_ARCHITECTURE` and the profile and program folders, which an AppContainer launch
+   needs: without them `CreateProcessW` fails with `ERROR_ENVVAR_NOT_FOUND`, 203) plus explicit
    overrides, checked with a sentinel variable with and without overrides. The child also gets
    real standard handles (finding 3). If profile creation, granting or verification fails,
    detection reports the backend unavailable with the reason and `SandboxMode::Required` keeps

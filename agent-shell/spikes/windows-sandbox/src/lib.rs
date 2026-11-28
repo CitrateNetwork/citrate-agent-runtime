@@ -83,9 +83,23 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 const HRESULT_ALREADY_EXISTS: i32 = 0x800700B7_u32 as i32;
 
 /// The only parent variables an AppContainer child receives (names compared ignoring case):
-/// what Windows programs need to start, none of which holds a credential. Everything else,
-/// API tokens included, is dropped; callers add what a session needs as overrides.
+/// what Windows programs need to start, all of them system names or folder paths, none of
+/// which holds a credential. Everything else, API tokens included, is dropped; callers add
+/// what a session needs as overrides. The profile folders are required: with them missing,
+/// `CreateProcessW` refuses an AppContainer launch with `ERROR_ENVVAR_NOT_FOUND` (203), as
+/// measured on the runner.
 pub const CONTAINER_ENV: &[&str] = &[
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+    "ALLUSERSPROFILE",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "PUBLIC",
     "SystemRoot",
     "windir",
     "SystemDrive",
