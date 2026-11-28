@@ -14,7 +14,7 @@
 //! Operations: `write <file>`, `read <file>`, `connect <ip:port>` (5 s timeout),
 //! `pipe <\\.\pipe\name>` (send `ping`, expect `pong`), and `exec <log> <program> [args]`
 //! (run a program as the probe's own child, so with the same token, write its stdout and
-//! stderr to `<log>`, and exit with its exit code).
+//! stderr to `<log>`, and exit with its exit code; if capturing fails, write why to `<log>`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -80,7 +80,19 @@ fn run(args: &[String]) -> u32 {
                     }
                     out.status.code().map_or(NO_OS_CODE, |c| c as u32)
                 }
-                Err(e) => code(&e),
+                Err(e) => {
+                    // Record why, then try again with no stdio pipes to tell a pipe failure
+                    // from a spawn failure.
+                    let retry = std::process::Command::new(program)
+                        .args(rest)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    let note = format!("output() failed: {e} ({e:?}); without pipes: {retry:?}");
+                    let _ = std::fs::write(log, note);
+                    code(&e)
+                }
             }
         }
         _ => USAGE,
