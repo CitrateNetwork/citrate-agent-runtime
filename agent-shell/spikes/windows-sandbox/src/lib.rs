@@ -43,14 +43,16 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, FreeSid, GetLengthSid, SecurityImpersonation, SetTokenInformation,
-    TokenIntegrityLevel, TokenPrimary, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    DuplicateTokenEx, FreeSid, GetLengthSid, GetTokenInformation, SecurityImpersonation,
+    SetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer, TokenPrimary, ACL,
+    DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, PIPE_ACCESS_DUPLEX,
+    FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -66,8 +68,8 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW, STARTUPINFOW,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`: the profile exists from an earlier run.
@@ -206,12 +208,26 @@ impl AppContainer {
     }
 
     /// Run `exe args` inside this container (and a Job Object) with `cwd` as its current
-    /// directory; return its exit code.
+    /// directory; return its exit code. The process is checked to hold an AppContainer token
+    /// before it is resumed; if it does not, it is killed and the run is refused.
     pub fn run(
         &self,
         exe: &Path,
         args: &[&OsStr],
         cwd: &Path,
+        timeout: Duration,
+    ) -> io::Result<u32> {
+        self.run_with_env(exe, args, cwd, &[], timeout)
+    }
+
+    /// [`AppContainer::run`] with these variables set (or replaced, ignoring case) in the
+    /// inherited environment, for example a scratch `HOME` inside a granted folder.
+    pub fn run_with_env(
+        &self,
+        exe: &Path,
+        args: &[&OsStr],
+        cwd: &Path,
+        env: &[(&OsStr, &OsStr)],
         timeout: Duration,
     ) -> io::Result<u32> {
         let caps = SECURITY_CAPABILITIES {
@@ -220,7 +236,7 @@ impl AppContainer {
             CapabilityCount: 0,
             Reserved: 0,
         };
-        launch(exe, args, cwd, timeout, Isolation::AppContainer(&caps))
+        launch(exe, args, cwd, env, timeout, Isolation::AppContainer(&caps))
     }
 }
 
@@ -243,7 +259,7 @@ pub fn run_unsandboxed(
     cwd: &Path,
     timeout: Duration,
 ) -> io::Result<u32> {
-    launch(exe, args, cwd, timeout, Isolation::None)
+    launch(exe, args, cwd, &[], timeout, Isolation::None)
 }
 
 /// Run `exe args` in a Job Object with the caller's token lowered to Low integrity.
@@ -310,6 +326,7 @@ pub fn run_low_integrity(
         exe,
         args,
         cwd,
+        &[],
         timeout,
         Isolation::Token(dup.as_raw_handle() as HANDLE),
     )
@@ -362,10 +379,13 @@ fn launch(
     exe: &Path,
     args: &[&OsStr],
     cwd: &Path,
+    env: &[(&OsStr, &OsStr)],
     timeout: Duration,
     iso: Isolation<'_>,
 ) -> io::Result<u32> {
     let app = wide(exe.as_os_str());
+    let block = (!env.is_empty()).then(|| env_block(env));
+    let env_ptr: *const c_void = block.as_ref().map_or(null(), |b| b.as_ptr().cast());
     let mut cmdline = command_line(exe.as_os_str(), args);
     let dir = wide(cwd.as_os_str());
     let mut attrs = None;
@@ -377,6 +397,9 @@ fn launch(
         lpAttributeList: null_mut(),
     };
     let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+    if block.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
     if let Isolation::AppContainer(caps) = iso {
         let mut list = AttrList::new(1)?;
         // SAFETY: the list is initialised for one attribute; `caps` outlives the process
@@ -414,7 +437,7 @@ fn launch(
                 null(),
                 0,
                 flags,
-                null(),
+                env_ptr,
                 dir.as_ptr(),
                 &si.StartupInfo,
                 &mut pi,
@@ -426,7 +449,7 @@ fn launch(
                 null(),
                 0,
                 flags,
-                null(),
+                env_ptr,
                 dir.as_ptr(),
                 (&si as *const STARTUPINFOEXW).cast(),
                 &mut pi,
@@ -444,6 +467,23 @@ fn launch(
             OwnedHandle::from_raw_handle(pi.hThread as RawHandle),
         )
     };
+    if let Isolation::AppContainer(_) = iso {
+        // Fail closed: a launch that silently dropped the attribute list (for example without
+        // EXTENDED_STARTUPINFO_PRESENT, the red commit of this spike) must never run.
+        match token_is_app_container(process.as_raw_handle() as HANDLE) {
+            Ok(true) => {}
+            Ok(false) => {
+                kill(&process);
+                return Err(io::Error::other(
+                    "the child does not hold an AppContainer token; refusing to run it",
+                ));
+            }
+            Err(e) => {
+                kill(&process);
+                return Err(e);
+            }
+        }
+    }
     let job = match new_job() {
         Ok(j) => j,
         Err(e) => {
@@ -489,6 +529,57 @@ fn launch(
     Ok(code)
 }
 
+/// Whether the primary token of `process` is an AppContainer token.
+fn token_is_app_container(process: HANDLE) -> io::Result<bool> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: `process` is a valid process handle; `token` is checked.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `token` is a fresh handle nothing else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token as RawHandle) };
+    let mut is_ac = 0u32;
+    let mut len = 0u32;
+    // SAFETY: the output buffer is a correctly sized u32 that outlives the call.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle() as HANDLE,
+            TokenIsAppContainer,
+            (&mut is_ac as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(is_ac != 0)
+}
+
+/// A Unicode environment block: the inherited variables with `overrides` applied (names
+/// compared ignoring ASCII case, as Windows does), sorted, double-NUL terminated.
+fn env_block(overrides: &[(&OsStr, &OsStr)]) -> Vec<u16> {
+    let key = |k: &OsStr| k.to_string_lossy().to_ascii_uppercase();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| !overrides.iter().any(|(o, _)| key(o) == key(k)))
+        .collect();
+    vars.extend(
+        overrides
+            .iter()
+            .map(|(k, v)| (k.to_os_string(), v.to_os_string())),
+    );
+    vars.sort_by_key(|(k, _)| key(k));
+    let mut out = Vec::new();
+    for (k, v) in vars {
+        out.extend(k.encode_wide());
+        out.push(b'=' as u16);
+        out.extend(v.encode_wide());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
 fn new_job() -> io::Result<OwnedHandle> {
     // SAFETY: default security, unnamed job; the result is checked.
     let raw = unsafe { CreateJobObjectW(null(), null()) };
@@ -530,7 +621,10 @@ pub struct PipeRelay {
 impl PipeRelay {
     /// Create `\\.\pipe\<leaf>` with a DACL granting SYSTEM, Administrators and the owner full
     /// access and the container SID read and write, labelled Low so the Low-integrity
-    /// container may write to it. Remote clients are rejected.
+    /// container may write to it. Remote clients are rejected, and creation fails if any
+    /// instance of the name already exists (no squatting by a process that got there first).
+    /// The DACL admits the owner's other processes too, so a real relay must also check a
+    /// per-session token on every connection (L2-WP10).
     pub fn listen(leaf: &str, container: &AppContainer) -> io::Result<Self> {
         let name = format!(r"\\.\pipe\{leaf}");
         let sddl = format!(
@@ -561,7 +655,7 @@ impl PipeRelay {
         let raw = unsafe {
             CreateNamedPipeW(
                 wname.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 64,
@@ -661,6 +755,25 @@ mod tests {
         let a: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
         let w = command_line(OsStr::new(exe), &a);
         String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    #[test]
+    fn this_test_process_is_not_an_app_container() {
+        // SAFETY: the pseudo-handle of the current process is always valid.
+        let me = unsafe { GetCurrentProcess() };
+        assert!(!token_is_app_container(me).expect("query own token"));
+    }
+
+    #[test]
+    fn env_block_replaces_ignoring_case_and_is_double_nul_terminated() {
+        let b = env_block(&[(OsStr::new("home"), OsStr::new(r"C:\scratch"))]);
+        assert_eq!(&b[b.len() - 2..], &[0, 0]);
+        let text = String::from_utf16_lossy(&b);
+        let homes: Vec<&str> = text
+            .split('\0')
+            .filter(|e| e.to_ascii_uppercase().starts_with("HOME="))
+            .collect();
+        assert_eq!(homes, vec![r"home=C:\scratch"]);
     }
 
     #[test]

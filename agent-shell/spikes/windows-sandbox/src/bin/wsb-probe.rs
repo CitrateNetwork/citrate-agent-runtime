@@ -5,8 +5,10 @@
 //! - `0`: the operation succeeded;
 //! - the raw Win32 or Winsock error code when the OS refused it (for example `5`,
 //!   `ERROR_ACCESS_DENIED`, or `10013`, `WSAEACCES`);
-//! - [`NO_OS_CODE`] when it failed without an OS error code (an unexpected pipe reply, a
-//!   timeout);
+//! - [`TIMED_OUT`] when a connect got no answer within its timeout (no OS code: the
+//!   packets were dropped, not refused);
+//! - [`NO_OS_CODE`] when it failed without an OS error code otherwise (an unexpected pipe
+//!   reply);
 //! - [`USAGE`] for a malformed command line.
 //!
 //! Operations: `write <file>`, `read <file>`, `connect <ip:port>` (5 s timeout),
@@ -18,10 +20,12 @@ use std::time::Duration;
 
 const NO_OS_CODE: u32 = 0xE000_0001;
 const USAGE: u32 = 0xE000_0002;
+const TIMED_OUT: u32 = 0xE000_0003;
 
 fn code(e: &std::io::Error) -> u32 {
     match e.raw_os_error() {
         Some(c) if c != 0 => c as u32,
+        _ if e.kind() == std::io::ErrorKind::TimedOut => TIMED_OUT,
         _ => NO_OS_CODE,
     }
 }

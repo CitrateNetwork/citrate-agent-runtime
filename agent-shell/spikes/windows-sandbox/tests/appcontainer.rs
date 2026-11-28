@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
+/// The probe's code for a connect that got no answer at all (see `wsb-probe.rs`).
+const PROBE_TIMED_OUT: u32 = 0xE000_0003;
 const T: Duration = Duration::from_secs(30);
 
 /// A session layout: a worktree the container may use, a sibling folder it may not, and a
@@ -131,6 +133,7 @@ fn appcontainer_denies_direct_network() {
     let s = session("net");
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
     let loopback = listener.local_addr().expect("addr").to_string();
+    let mut results = Vec::new();
     for target in [loopback.as_str(), "1.1.1.1:443"] {
         assert_eq!(
             s.control(&os(&["connect", target])),
@@ -138,10 +141,15 @@ fn appcontainer_denies_direct_network() {
             "control connect to {target}"
         );
         let code = s.sandboxed(&os(&["connect", target]));
-        println!("MEASURE appcontainer connect {target} exit={code}");
+        println!("MEASURE appcontainer connect {target} exit={code:#x}");
+        results.push((target.to_string(), code));
+    }
+    for (target, code) in results {
+        // No connection either way: refused by Winsock (WSA* codes), or dropped so the
+        // connect never completes. Anything else (0, a crash code) fails.
         assert!(
-            (10000..12000).contains(&code),
-            "connect to {target} must be refused by Winsock, got exit {code}"
+            (10000..12000).contains(&code) || code == PROBE_TIMED_OUT,
+            "connect to {target} must not complete, got exit {code:#x}"
         );
     }
 }
@@ -234,6 +242,15 @@ fn toolchain_inside_appcontainer_measurement() {
         ),
         ("git", 2, os(&["init", "-q", &p(&s.worktree.join("repo"))])),
     ];
+    // A scratch HOME inside the worktree, as the design gives every agent (Git reads its
+    // global config from HOME and fails closed on a config it may not read).
+    let home = s.worktree.join(".home");
+    std::fs::create_dir(&home).expect("scratch home");
+    let home_os = home.clone().into_os_string();
+    let scratch_env: [(&OsStr, &OsStr); 2] = [
+        (OsStr::new("HOME"), home_os.as_os_str()),
+        (OsStr::new("XDG_CONFIG_HOME"), home_os.as_os_str()),
+    ];
     for (tool, up, args) in tools {
         let found = std::process::Command::new("where.exe")
             .arg(tool)
@@ -260,8 +277,11 @@ fn toolchain_inside_appcontainer_measurement() {
             .expect("grant tool folder");
         let grant_time = t.elapsed();
         let after = s.ac.run(&exe, &refs(&args), &s.worktree, T);
+        let _ = std::fs::remove_dir_all(s.worktree.join("repo"));
+        let after_home =
+            s.ac.run_with_env(&exe, &refs(&args), &s.worktree, &scratch_env, T);
         println!(
-            "MEASURE toolchain {tool} exe={} root={} no-grant={before:?} granted={after:?} grant-time={grant_time:?}",
+            "MEASURE toolchain {tool} exe={} root={} no-grant={before:?} granted={after:?} granted+scratch-home={after_home:?} grant-time={grant_time:?}",
             exe.display(),
             root.display()
         );

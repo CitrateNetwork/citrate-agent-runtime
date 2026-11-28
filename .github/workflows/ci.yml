@@ -105,7 +105,13 @@ jobs:
           CARGO_INCREMENTAL: 0
         run: cargo test -p citrate-agent-shell --locked
 
-      # L2-WP11a: the Windows agent-sandbox spike (not shipped). Its tests are measurements
+      - name: cargo build --release (agent-sidecar, x86_64-pc-windows-msvc)
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo build --release --locked -p agent-sidecar --target x86_64-pc-windows-msvc
+
+      # L2-WP11a: the Windows agent-sandbox spike (not shipped), after the product steps so a
+      # spike failure never hides their result. Its tests are measurements
       # against this runner's OS; CITRATE_WSB_MEASURE=1 also opts into the toolchain pass,
       # which changes ACLs on the runner's own tool folders (safe only on a throwaway VM).
       - name: cargo clippy (Windows sandbox spike)
@@ -116,11 +122,6 @@ jobs:
           CARGO_INCREMENTAL: 0
           CITRATE_WSB_MEASURE: "1"
         run: cargo test -p citrate-windows-sandbox-spike --locked -- --nocapture --test-threads=1
-
-      - name: cargo build --release (agent-sidecar, x86_64-pc-windows-msvc)
-        env:
-          CARGO_INCREMENTAL: 0
-        run: cargo build --release --locked -p agent-sidecar --target x86_64-pc-windows-msvc
 
   hic-terminology:
     name: HIC terminology guard (public-claims accuracy)
