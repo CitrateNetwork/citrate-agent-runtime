@@ -75,6 +75,9 @@ ignore = [
     #   RUSTSEC-2026-0352..0364 wasmtime(-wasi) 49.0.2 -> 49.0.3
     # 2026-10-22 refresh, also fixed in-lock:
     #   RUSTSEC-2026-0381 webpki-roots 1.0.7 -> 1.0.10; RUSTSEC-2026-0382 rustls-webpki 0.103.15 -> 0.103.16
+    # 2026-11-23 refresh, also fixed in-lock:
+    #   RUSTSEC-2026-0566..0573 wasmtime 49.0.5 -> 49.0.7; RUSTSEC-2026-0587 wasmtime-wasi 49.0.5 -> 49.0.7
+    #   RUSTSEC-2026-0592 url 2.5.8 -> 2.5.9
     #
     # RUSTSEC-2026-0220 — ruint <1.20.0: incorrect overflow flags +
     # truncated shift amounts on Uint shift ops (CWE-682). ruint is
