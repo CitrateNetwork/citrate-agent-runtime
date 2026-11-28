@@ -12,7 +12,9 @@
 //! - [`USAGE`] for a malformed command line.
 //!
 //! Operations: `write <file>`, `read <file>`, `connect <ip:port>` (5 s timeout),
-//! `pipe <\\.\pipe\name>` (send `ping`, expect `pong`).
+//! `pipe <\\.\pipe\name>` (send `ping`, expect `pong`), and `exec <log> <program> [args]`
+//! (run a program as the probe's own child, so with the same token, write its stdout and
+//! stderr to `<log>`, and exit with its exit code).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -65,6 +67,19 @@ fn run(args: &[String]) -> u32 {
             match pipe.read_exact(&mut reply) {
                 Ok(()) if &reply == b"pong" => 0,
                 Ok(()) => NO_OS_CODE,
+                Err(e) => code(&e),
+            }
+        }
+        [op, log, program, rest @ ..] if op == "exec" => {
+            match std::process::Command::new(program).args(rest).output() {
+                Ok(out) => {
+                    let mut text = out.stdout;
+                    text.extend_from_slice(&out.stderr);
+                    if let Err(e) = std::fs::write(log, text) {
+                        return code(&e);
+                    }
+                    out.status.code().map_or(NO_OS_CODE, |c| c as u32)
+                }
                 Err(e) => code(&e),
             }
         }

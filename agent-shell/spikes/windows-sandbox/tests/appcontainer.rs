@@ -286,4 +286,38 @@ fn toolchain_inside_appcontainer_measurement() {
             root.display()
         );
     }
+    // Git still exits 128 above: run it as the probe's child so its own message is captured
+    // into the worktree, with the scratch HOME, then also without system-level config.
+    let log = s.worktree.join("git.log");
+    let git = String::from_utf8_lossy(
+        &std::process::Command::new("where.exe")
+            .arg("git")
+            .output()
+            .expect("where")
+            .stdout,
+    )
+    .lines()
+    .next()
+    .map(|l| l.trim().to_string())
+    .expect("git on PATH");
+    let repo = p(&s.worktree.join("repo-diag"));
+    let args = os(&["exec", &p(&log), &git, "init", "-q", &repo]);
+    let nosystem: [(&OsStr, &OsStr); 3] = [
+        scratch_env[0],
+        scratch_env[1],
+        (OsStr::new("GIT_CONFIG_NOSYSTEM"), OsStr::new("1")),
+    ];
+    for (label, env) in [
+        ("scratch-home", &scratch_env[..]),
+        ("scratch-home+nosystem", &nosystem[..]),
+    ] {
+        let _ = std::fs::remove_dir_all(&repo);
+        let code =
+            s.ac.run_with_env(&s.probe, &refs(&args), &s.worktree, env, T);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        println!(
+            "MEASURE toolchain git-diag {label} exit={code:?} output={:?}",
+            text.trim()
+        );
+    }
 }
