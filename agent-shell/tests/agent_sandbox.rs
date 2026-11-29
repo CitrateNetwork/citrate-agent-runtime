@@ -243,6 +243,22 @@ fn bwrap_isolates_network_and_binds_only_session_folders_writable() {
         a.windows(2).any(|w| w[0] == "--cap-drop" && w[1] == "ALL"),
         "{a:?}"
     );
+    // Always a user namespace with the agent unprivileged inside, and a read-only /proc.
+    assert!(
+        a.windows(5)
+            .any(|w| w == ["--unshare-user", "--uid", "65534", "--gid", "65534"]),
+        "{a:?}"
+    );
+    assert!(
+        a.windows(4)
+            .any(|w| w == ["--proc", "/proc", "--remount-ro", "/proc"]),
+        "{a:?}"
+    );
+    // Of /etc only named files; never the folder, shadow files or SSH host keys.
+    for never in ["/etc", "/etc/shadow", "/etc/gshadow", "/etc/ssh", "/etc/sudoers"] {
+        assert!(!a.iter().any(|x| x == never), "{never} is bound: {a:?}");
+    }
+    assert!(a.iter().any(|x| x == "/etc/passwd"), "{a:?}");
     assert!(!a.iter().any(|x| x == "--share-net"), "{a:?}");
     let writable: Vec<String> = a
         .windows(3)
@@ -276,6 +292,7 @@ fn bwrap_protections_sit_on_top_of_the_writable_binds() {
     let admin = fx.p("ws/.git/worktrees/s1");
     assert!(pos("--ro-bind", &admin.join("commondir")) > last_bind);
     assert!(pos("--ro-bind", &admin.join("gitdir")) > last_bind);
+    assert!(pos("--ro-bind", &admin.join("HEAD")) > last_bind);
     // The shared git folder is read-only, bound before the admin folder that sits inside it.
     assert!(pos("--ro-bind", &fx.p("ws/.git")) < pos("--bind", &admin));
 }
