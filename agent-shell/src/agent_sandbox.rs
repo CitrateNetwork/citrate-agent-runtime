@@ -7,7 +7,8 @@
 //!   and (for a git worktree) the worktree's admin folder in the shared repository
 //!   (`<repo>/.git/worktrees/<id>`, where git keeps this session's index and HEAD).
 //! - **Reads** of those, the system and toolchain folders a program needs to start
-//!   ([`crate::sandbox::MACOS_SYSTEM_READ`], [`crate::sandbox::LINUX_SYSTEM_READ`]), the extra read
+//!   ([`crate::sandbox::MACOS_SYSTEM_READ`] less `/dev`, [`crate::sandbox::LINUX_SYSTEM_READ`];
+//!   on macOS only the device nodes in [`MACOS_DEVICE_READ`]), the extra read
 //!   roots the caller names (the harness install, toolchains), and the shared git folder
 //!   (`<repo>/.git`), read only.
 //! - **Never**: the member's other files, the keychain, the wallet vault, node data or Citrate app
@@ -251,6 +252,25 @@ fn check_pointer(worktree: &Path, admin: &Path) -> Result<(), String> {
 // Seatbelt
 // ------------------------------------------------------------------------------------------
 
+/// The system folders the agent reads on macOS: the per-command set less `/dev`. A whole session
+/// gets only the device nodes below, never the folder, so the member's terminal devices
+/// (`/dev/ttys*`, which the member's own processes can open) stay out of reach.
+fn macos_system_read() -> impl Iterator<Item = &'static str> {
+    MACOS_SYSTEM_READ.iter().copied().filter(|p| *p != "/dev")
+}
+
+/// The device nodes the agent may read on macOS (fixed names, never a caller's path).
+pub const MACOS_DEVICE_READ: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/dtracehelper",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+];
+
 /// A case-insensitive regex for a fixed ASCII name (never for a caller's path).
 fn ci(name: &str) -> String {
     name.chars()
@@ -281,10 +301,14 @@ pub fn agent_seatbelt_profile(spec: &AgentSandboxSpec) -> String {
         "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))\n",
     );
     p.push_str("(allow file-read* (literal \"/\")");
-    for i in 0..MACOS_SYSTEM_READ.len() {
+    for i in 0..macos_system_read().count() {
         p.push_str(&format!(" (subpath (param \"Y{i}\"))"));
     }
-    p.push_str(")\n");
+    for d in MACOS_DEVICE_READ {
+        p.push_str(&format!(" (literal \"{d}\")"));
+    }
+    // The process's own descriptors (`/dev/fd/<n>`): a duplicate of what it already holds.
+    p.push_str(" (subpath \"/dev/fd\"))\n");
     if !spec.read_roots.is_empty() || spec.git.is_some() {
         p.push_str("(allow file-read*");
         for i in 0..spec.read_roots.len() {
@@ -304,7 +328,7 @@ pub fn agent_seatbelt_profile(spec: &AgentSandboxSpec) -> String {
     }
     p.push_str(")\n");
     p.push_str(
-        "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n",
+        "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\"))\n",
     );
     p.push_str("(allow file-ioctl (literal \"/dev/dtracehelper\"))\n");
     // Protections: Seatbelt applies the last matching rule, so these follow every allow.
@@ -355,7 +379,7 @@ pub fn agent_seatbelt_command(
         a.push("-D".into());
         a.push(s);
     };
-    for (i, y) in MACOS_SYSTEM_READ.iter().enumerate() {
+    for (i, y) in macos_system_read().enumerate() {
         param(format!("Y{i}"), Path::new(y));
     }
     for (i, r) in spec.read_roots.iter().enumerate() {
