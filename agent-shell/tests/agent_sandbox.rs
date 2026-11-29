@@ -203,7 +203,11 @@ fn seatbelt_denials_come_after_every_allow() {
 #[test]
 fn seatbelt_reads_named_device_nodes_not_the_device_folder() {
     let fx = Fx::new();
-    let a = strs(&agent_seatbelt_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    let a = strs(&agent_seatbelt_command(
+        &fx.spec(),
+        Path::new("/bin/sh"),
+        &[],
+    ));
     assert!(
         !a.iter().any(|x| x.starts_with('Y') && x.ends_with("=/dev")),
         "the whole /dev folder is never readable: {a:?}"
@@ -542,6 +546,37 @@ fn git_hooks_and_env_files_in_the_worktree_are_not_writable() {
         std::fs::read_to_string(fx.wt().join(".env")).expect("env"),
         "SECRET=1\n"
     );
+}
+
+#[test]
+fn only_the_named_device_nodes_are_usable() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let s = fx.spec();
+    let (ok, out, err) = run_in(
+        &b,
+        &s,
+        "head -c 4 /dev/urandom | wc -c | tr -d ' ' && echo e > /dev/stderr && echo n > /dev/null",
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), "4");
+    assert_eq!(err.trim(), "e");
+    if cfg!(target_os = "macos") {
+        // Terminal devices (a new pty, or the member's own terminals) are not reachable.
+        let mut ttys = vec!["/dev/ptmx".to_string(), "/dev/tty".to_string()];
+        if let Ok(rd) = std::fs::read_dir("/dev") {
+            ttys.extend(
+                rd.flatten()
+                    .map(|e| format!("/dev/{}", e.file_name().to_string_lossy()))
+                    .filter(|n| n.starts_with("/dev/ttys"))
+                    .take(4),
+            );
+        }
+        for t in ttys {
+            let (ok, _, _) = run_in(&b, &s, &format!("exec 3< {t}"));
+            assert!(!ok, "{t} must not open inside the sandbox");
+        }
+    }
 }
 
 #[test]
