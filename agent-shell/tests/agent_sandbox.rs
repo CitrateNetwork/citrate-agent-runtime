@@ -198,7 +198,11 @@ fn seatbelt_denials_come_after_every_allow() {
 #[test]
 fn seatbelt_reads_named_device_nodes_not_the_device_folder() {
     let fx = Fx::new();
-    let a = strs(&agent_seatbelt_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    let a = strs(&agent_seatbelt_command(
+        &fx.spec(),
+        Path::new("/bin/sh"),
+        &[],
+    ));
     assert!(
         !a.iter().any(|x| x.starts_with('Y') && x.ends_with("=/dev")),
         "the whole /dev folder is never readable: {a:?}"
