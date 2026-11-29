@@ -36,8 +36,9 @@
 //!
 //! Backends: macOS Seatbelt (`sandbox-exec`, a `(deny default)` profile with every path passed
 //! as a `-D` parameter, never spliced into the profile text) and Linux bubblewrap (fresh
-//! namespaces with networking unshared, a new session so the agent cannot push input into a
-//! terminal, `--die-with-parent`, and only the session folders bound writable). Windows has no
+//! namespaces with networking unshared, every capability dropped, a new session so the agent
+//! cannot push input into a terminal, `--die-with-parent`, and only the session folders bound
+//! writable). Windows has no
 //! backend until L2-WP11b (AppContainer, ADR-2026-11-28): [`agent_command`] is never reached
 //! there because [`crate::sandbox::detect`] reports the backend unavailable.
 //!
@@ -416,6 +417,10 @@ pub fn agent_bwrap_command(
     let mut push = |xs: &[&std::ffi::OsStr]| a.extend(xs.iter().map(|x| x.to_os_string()));
     push(&[
         "--unshare-all".as_ref(),
+        // No capability inside, even when Core itself runs as root (bwrap keeps them for uid 0,
+        // which would let the agent remount a read-only bind as writable).
+        "--cap-drop".as_ref(),
+        "ALL".as_ref(),
         "--die-with-parent".as_ref(),
         "--new-session".as_ref(),
         "--dev".as_ref(),
