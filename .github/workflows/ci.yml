@@ -173,10 +173,16 @@ jobs:
           sudo apt-get install -y bubblewrap
           # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: A root-owned secret in a readable system folder (defence test)
+        run: |
+          sudo install -d -m 0755 /opt/citrate-ci
+          echo TOPSECRET | sudo tee /opt/citrate-ci/secret > /dev/null
+          sudo chmod 0600 /opt/citrate-ci/secret
       - name: cargo test (agent-shell, Linux, bwrap required)
         env:
           CARGO_INCREMENTAL: 0
           CITRATE_REQUIRE_BWRAP: "1"
+          CITRATE_ROOT_SECRET: /opt/citrate-ci/secret
         run: cargo test -p citrate-agent-shell --locked
 
   hic-terminology:

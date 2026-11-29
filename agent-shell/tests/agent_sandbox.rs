@@ -345,8 +345,20 @@ fn agent_command_refuses_an_invalid_spec_before_anything_starts() {
 // Live runs
 // ------------------------------------------------------------------------------------------
 
-/// The backend on this machine, or `None` to skip (never when CI requires a backend).
+/// This test process runs as root (a build host; CI runs as an unprivileged user).
+fn as_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The backend on this machine, or `None` to skip (never when CI requires a backend). As root
+/// the agent sandbox refuses to start (see `agent_launch_is_refused_while_core_runs_as_root`),
+/// so the live runs need an unprivileged user.
 fn live_backend() -> Option<Backend> {
+    if as_root() {
+        eprintln!("skipping a live agent sandbox test: it runs as root, where the sandbox refuses");
+        return None;
+    }
     match citrate_agent_shell::sandbox::detect() {
         Ok(b) => Some(b),
         Err(why) => {
@@ -387,6 +399,43 @@ fn run_open(cwd: &Path, script: &str) -> bool {
 
 fn sq(p: &Path) -> String {
     format!("'{}'", p.display())
+}
+
+/// As root the launch is refused before anything starts: a user namespace started by root maps
+/// the agent back to root outside.
+#[test]
+fn agent_launch_is_refused_while_core_runs_as_root() {
+    if !as_root() {
+        eprintln!("skipping: only meaningful as root (build hosts)");
+        return;
+    }
+    let fx = Fx::new();
+    for b in [
+        Backend::Bwrap {
+            exe: PathBuf::from("/usr/bin/bwrap"),
+        },
+        Backend::Seatbelt {
+            exe: PathBuf::from("/usr/bin/sandbox-exec"),
+        },
+    ] {
+        let e = agent_command(&b, &fx.spec(), Path::new("/bin/sh"), &[]).expect_err("refused as root");
+        assert!(e.contains("while Core runs as root"), "{e}");
+    }
+}
+
+/// Defence in depth on Linux: a root-owned 0600 file in a readable system folder stays
+/// unreadable to the agent (CI creates one with sudo and names it in CITRATE_ROOT_SECRET).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_owned_secret_in_a_read_root_is_unreadable() {
+    let Some(b) = live_backend() else { return };
+    let Some(secret) = std::env::var_os("CITRATE_ROOT_SECRET").map(PathBuf::from) else {
+        eprintln!("skipping: CITRATE_ROOT_SECRET is not set");
+        return;
+    };
+    let fx = Fx::new();
+    let (ok, out, _) = run_in(&b, &fx.spec(), &format!("cat {}", sq(&secret)));
+    assert!(!ok && !out.contains("TOPSECRET"), "{out}");
 }
 
 #[test]
