@@ -423,6 +423,165 @@ async fn core_faucet_events_are_recorded_with_the_right_tier() {
     }
 }
 
+/// core #1006: the L2 HIC engine's records (core `lanes/l2/hic/record.rs`): an `Allow` it gave
+/// (`hic.decision`), a level change (`hic.level_changed`) and a quarantine (`hic.quarantine`).
+#[tokio::test(flavor = "multi_thread")]
+async fn core_hic_engine_records_are_written_with_their_tier_and_actor() {
+    let fx = Fx::new();
+    let st = fx.state(vec![], None, None, true);
+    let batch = serde_json::json!({ "records": [
+        core_record(1, "hic.decision", "auto_read_only", None),
+        core_record(2, "hic.decision", "auto_within_budget", None),
+        core_record(3, "hic.decision", "auto_in_sandbox", None),
+        core_record(4, "hic.decision", "approved", None),
+        core_record(5, "hic.decision", "denied", None),
+        core_record(6, "hic.level_changed", "approved", Some("completed")),
+        core_record(7, "hic.quarantine", "approved", Some("completed")),
+    ]});
+    let (s, v) = call(&st, "POST", "/records/core", batch).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["written"], 7);
+    let recs: Vec<_> = fx
+        .records()
+        .into_iter()
+        .filter_map(|r| match r.record.entry {
+            Entry::Decision(d) => Some((r.record.seq, r.record.actor, d)),
+            _ => None,
+        })
+        .collect();
+    let got: Vec<_> = recs
+        .iter()
+        .map(|(_, a, d)| (d.kind.as_str(), d.tier, d.decision, a.kind, a.id.as_str()))
+        .collect();
+    use citrate_agent_records::ActorKind::{Daemon, Member};
+    assert_eq!(
+        got,
+        vec![
+            (
+                "hic.decision",
+                HicTier::Hic0,
+                Decision::AutoReadOnly,
+                Daemon,
+                "citrate-core"
+            ),
+            (
+                "hic.decision",
+                HicTier::Hic2,
+                Decision::AutoWithinBudget,
+                Daemon,
+                "citrate-core"
+            ),
+            (
+                "hic.decision",
+                HicTier::Hic3,
+                Decision::AutoInSandbox,
+                Daemon,
+                "citrate-core"
+            ),
+            (
+                "hic.decision",
+                HicTier::Hic1,
+                Decision::Approved,
+                Member,
+                "member"
+            ),
+            (
+                "hic.decision",
+                HicTier::Hic1,
+                Decision::Denied,
+                Member,
+                "member"
+            ),
+            (
+                "hic.level_changed",
+                HicTier::Hic1,
+                Decision::Approved,
+                Member,
+                "member"
+            ),
+            (
+                "hic.quarantine",
+                HicTier::Hic1,
+                Decision::Approved,
+                Daemon,
+                "citrate-core"
+            ),
+        ]
+    );
+    // The engine writes before the effect: no result is reported, so none is guessed.
+    for (seq, _, d) in &recs[..3] {
+        assert_eq!(
+            outcome_of(&fx, *seq),
+            Some(Outcome::OutcomeUnknown),
+            "{}",
+            d.kind
+        );
+    }
+    assert_eq!(outcome_of(&fx, recs[4].0), None);
+    assert_eq!(outcome_of(&fx, recs[6].0), Some(Outcome::Completed));
+    fx.anchor_covers_all();
+
+    // L2-WP05 envelope records: the member's grant and revoke, and each use inside one (HIC-2).
+    let batch = serde_json::json!({ "records": [
+        core_record(20, "hic.envelope_granted", "approved", Some("completed")),
+        core_record(21, "hic.envelope_used", "auto_within_budget", None),
+        core_record(22, "hic.envelope_revoked", "approved", Some("completed")),
+    ]});
+    let (s, v) = call(&st, "POST", "/records/core", batch).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let env: Vec<_> = decisions(&fx)
+        .into_iter()
+        .filter(|(_, d)| d.kind.starts_with("hic.envelope_"))
+        .map(|(_, d)| (d.kind, d.tier, d.decision))
+        .collect();
+    assert_eq!(
+        env,
+        vec![
+            (
+                "hic.envelope_granted".to_string(),
+                HicTier::Hic1,
+                Decision::Approved
+            ),
+            (
+                "hic.envelope_used".to_string(),
+                HicTier::Hic2,
+                Decision::AutoWithinBudget
+            ),
+            (
+                "hic.envelope_revoked".to_string(),
+                HicTier::Hic1,
+                Decision::Approved
+            ),
+        ]
+    );
+
+    // A level change and a quarantine are never automatic and never denied; the automatic HIC-0
+    // and HIC-3 decisions belong to the engine's kind only; an envelope use is only HIC-2.
+    for bad in [
+        core_record(8, "hic.level_changed", "auto_in_sandbox", None),
+        core_record(9, "hic.level_changed", "denied", None),
+        core_record(10, "hic.quarantine", "denied", None),
+        core_record(11, "hic.quarantine", "auto_within_budget", None),
+        core_record(12, "escalation.spend", "auto_in_sandbox", None),
+        core_record(13, "faucet.topup", "auto_read_only", None),
+        core_record(14, "agent.tool_approval", "auto_in_sandbox", None),
+        core_record(15, "hic.decision", "maybe", None),
+        core_record(16, "hic.envelope_used", "auto_in_sandbox", None),
+        core_record(17, "hic.envelope_used", "approved", None),
+        core_record(18, "hic.envelope_granted", "auto_within_budget", None),
+        core_record(19, "hic.envelope_revoked", "denied", None),
+    ] {
+        let (s, v) = call(
+            &st,
+            "POST",
+            "/records/core",
+            serde_json::json!({ "records": [bad.clone()] }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_core_batch_writes_nothing() {
     let fx = Fx::new();
