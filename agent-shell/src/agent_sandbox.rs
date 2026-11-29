@@ -40,8 +40,9 @@
 //!
 //! Backends: macOS Seatbelt (`sandbox-exec`, a `(deny default)` profile with every path passed
 //! as a `-D` parameter, never spliced into the profile text) and Linux bubblewrap (fresh
-//! namespaces with networking unshared, a user namespace in which the agent is the unprivileged
-//! [`AGENT_ID`] (the launch is refused where that cannot be set up), every capability dropped, a
+//! namespaces with networking unshared, a user namespace in which the agent is [`AGENT_ID`] inside
+//! and the member's own non-root user outside (the launch is refused where that cannot be set up,
+//! and always while Core runs as root), every capability dropped, a
 //! read-only `/proc`, only the named `/etc` files ([`crate::sandbox::LINUX_ETC_READ`]), a new
 //! session so the agent cannot push input into a terminal, `--die-with-parent`, and only the
 //! session folders bound writable). Windows has no
@@ -523,21 +524,52 @@ pub fn agent_bwrap_command(
     a
 }
 
-/// Whether the agent sandbox works on this machine as [`agent_command`] starts it: on Linux a
-/// probe in the same namespaces must report the agent's user as [`AGENT_ID`] (never 0), so a
-/// machine where bubblewrap cannot create a user namespace for it reports the backend unavailable,
-/// with the reason, instead of running the agent with more authority. Probed once per process.
+/// Whether the agent sandbox works on this machine as [`agent_command`] starts it. Never while
+/// this process runs as root: the sandbox is built for the member's own unprivileged user, and a
+/// user namespace started by root maps the agent back to root outside. On Linux a probe in the
+/// same namespaces must then show the agent as [`AGENT_ID`] inside, mapped to a non-root user
+/// outside (`/proc/self/uid_map`), so a machine where bubblewrap cannot set that up reports the
+/// backend unavailable, with the reason, instead of running the agent with more authority. The
+/// Linux probe runs once per process.
 pub fn agent_backend_check(backend: &Backend) -> Result<(), String> {
     static LINUX: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    if runs_as_root() {
+        return Err("HIC-3 is not available while Core runs as root".to_string());
+    }
     match backend {
         Backend::Seatbelt { .. } => Ok(()),
         Backend::Bwrap { exe } => LINUX.get_or_init(|| probe_user(exe)).clone(),
     }
 }
 
+/// This process's effective user is root.
+fn runs_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The one line of `uid_map` the agent must see: [`AGENT_ID`] inside, one non-root user outside.
+fn uid_map_is_unprivileged(map: &str) -> bool {
+    let lines: Vec<Vec<&str>> = map
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .filter(|f: &Vec<&str>| !f.is_empty())
+        .collect();
+    matches!(lines.as_slice(), [f] if f.len() == 3
+        && f[0] == AGENT_ID
+        && f[1].parse::<u32>().is_ok_and(|outer| outer != 0)
+        && f[2] == "1")
+}
+
 fn probe_user(exe: &Path) -> Result<(), String> {
-    let script =
-        "while read k v rest; do case $k in Uid:) echo $v;; esac; done < /proc/self/status";
+    let script = "while read a b c; do echo $a $b $c; done < /proc/self/uid_map";
     let mut a: Vec<OsString> = Vec::new();
     for x in [
         "--unshare-all",
@@ -569,8 +601,7 @@ fn probe_user(exe: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("the agent sandbox probe could not start: {e}"))?;
-    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if out.status.success() && uid == AGENT_ID {
+    if out.status.success() && uid_map_is_unprivileged(&String::from_utf8_lossy(&out.stdout)) {
         Ok(())
     } else {
         Err(format!(
@@ -608,6 +639,20 @@ pub fn agent_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_unprivileged_mapping_passes() {
+        assert!(uid_map_is_unprivileged("     65534       1000          1\n"));
+        for bad in [
+            "     65534          0          1\n",
+            "         0       1000          1\n",
+            "     65534       1000          2\n",
+            "     65534       1000          1\n         0          0          1\n",
+            "",
+        ] {
+            assert!(!uid_map_is_unprivileged(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn ci_matches_both_cases_and_escapes_dots() {
