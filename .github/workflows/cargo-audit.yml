@@ -82,6 +82,11 @@ jobs:
         run: |
           python3 scripts/check_dalek_avx512.py --self-test
           python3 scripts/check_dalek_avx512.py
+          # Second layer, independent of reading the files: build curve25519-dalek 4.x with this
+          # job's toolchain, config and environment and fail if its rlib holds the IFMA backend
+          # (or its build script saw a nightly compiler). The self-test forces the backend on.
+          python3 scripts/probe_dalek_backend.py --self-test
+          python3 scripts/probe_dalek_backend.py
 
       - name: Run cargo audit
         # See audit.toml for the documented reason for each --ignore.
