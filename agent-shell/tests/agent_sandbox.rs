@@ -626,7 +626,10 @@ fn no_capability_no_root_and_no_remount_inside_bwrap() {
     let c = fx.p("ws/.git");
     let cfg = sq(&c.join("config"));
     for script in [
-        format!("mount -o remount,bind,rw {0} {0} && echo x >> {cfg}", sq(&c)),
+        format!(
+            "mount -o remount,bind,rw {0} {0} && echo x >> {cfg}",
+            sq(&c)
+        ),
         format!(
             "unshare -Urm sh -c 'mount -o remount,bind,rw {0} {0} && echo x >> {cfg}'",
             sq(&c)
@@ -674,7 +677,10 @@ fn system_secrets_are_not_readable() {
         "/etc/ssh/ssh_host_rsa_key",
     ] {
         let (ok, out, _) = run_in(&b, &fx.spec(), &format!("cat {f}"));
-        assert!(!ok && out.is_empty(), "{f} must be unreadable inside the sandbox");
+        assert!(
+            !ok && out.is_empty(),
+            "{f} must be unreadable inside the sandbox"
+        );
     }
     let (ok, out, err) = run_in(&b, &fx.spec(), "id -u");
     assert!(ok, "{err}");
