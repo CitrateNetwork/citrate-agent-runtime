@@ -163,7 +163,8 @@ pub struct CoreHicRecord {
     pub record_id: u64,
     /// See [`kind_rule`].
     pub kind: String,
-    /// `approved`, `denied`, `auto_within_budget`.
+    /// `approved`, `denied`, `auto_within_budget`, and for `hic.decision` also `auto_read_only`
+    /// and `auto_in_sandbox`.
     pub decision: String,
     pub subject: String,
     pub reason: String,
@@ -185,9 +186,11 @@ pub struct CoreWriteReq {
     pub records: Vec<CoreHicRecord>,
 }
 
-/// The decisions each core kind may carry. Only an escalation inside the member's daily budget
-/// and a faucet top-up inside the member's faucet budget are HIC-2 (`auto_within_budget`); every
-/// other kind is the member's own HIC-1 decision.
+/// The decisions each core kind may carry. Only an escalation inside the member's daily budget,
+/// a faucet top-up inside the member's faucet budget and an engine decision inside an envelope
+/// are HIC-2 (`auto_within_budget`); only the engine's own kind carries the HIC-0
+/// (`auto_read_only`) and HIC-3 (`auto_in_sandbox`) decisions; everything else is the member's
+/// own HIC-1 decision.
 fn kind_rule(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "grant.folder_added" | "grant.revoked" | "grant.reset" | "grant.full_access_confirmed" => {
@@ -199,6 +202,16 @@ fn kind_rule(kind: &str) -> Option<&'static [&'static str]> {
         // (HIC-2 when Hermes or an MCP client asked inside the member's budget).
         "faucet.budget_granted" | "faucet.budget_revoked" => &["approved"],
         "faucet.topup" => &["approved", "auto_within_budget"],
+        // core #1006: Core's HIC engine (core `lanes/l2/hic/record.rs`). Every `Allow` it gives
+        // is recorded before the effect; a level change and a quarantine are recorded as done.
+        "hic.decision" => &[
+            "auto_read_only",
+            "auto_within_budget",
+            "auto_in_sandbox",
+            "approved",
+            "denied",
+        ],
+        "hic.level_changed" | "hic.quarantine" => &["approved"],
         _ => return None,
     })
 }
@@ -220,9 +233,17 @@ pub fn core_to_events(r: &CoreHicRecord) -> Result<CoreEvents, String> {
             r.kind, r.decision
         ));
     }
+    // Core's HIC engine decides its automatic answers itself (whichever agent asked is named in
+    // the subject), and Core, not the member, enters a quarantine.
+    let engine = r.kind.starts_with("hic.");
+    let core = || Actor::daemon("citrate-core");
     let (decision, tier, actor) = match r.decision.as_str() {
+        "approved" if r.kind == "hic.quarantine" => (Decision::Approved, HicTier::Hic1, core()),
         "approved" => (Decision::Approved, HicTier::Hic1, Actor::member("member")),
         "denied" => (Decision::Denied, HicTier::Hic1, Actor::member("member")),
+        "auto_read_only" => (Decision::AutoReadOnly, HicTier::Hic0, core()),
+        "auto_in_sandbox" => (Decision::AutoInSandbox, HicTier::Hic3, core()),
+        _ if engine => (Decision::AutoWithinBudget, HicTier::Hic2, core()),
         _ => (
             Decision::AutoWithinBudget,
             HicTier::Hic2,
