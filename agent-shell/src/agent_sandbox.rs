@@ -527,8 +527,8 @@ pub fn agent_bwrap_command(
 /// Whether the agent sandbox works on this machine as [`agent_command`] starts it. Never while
 /// this process runs as root: the sandbox is built for the member's own unprivileged user, and a
 /// user namespace started by root maps the agent back to root outside. On Linux a probe in the
-/// same namespaces must then show the agent as [`AGENT_ID`] inside, mapped to a non-root user
-/// outside (`/proc/self/uid_map`), so a machine where bubblewrap cannot set that up reports the
+/// same namespaces must then show the agent as [`AGENT_ID`] inside with a single one-id mapping
+/// ([`probe_shows_agent_user`]), so a machine where bubblewrap cannot set that up reports the
 /// backend unavailable, with the reason, instead of running the agent with more authority. Never
 /// either while this Linux process holds an effective capability. The Linux probe runs once per
 /// process.
@@ -580,21 +580,28 @@ fn cap_eff_is_zero(status: &str) -> bool {
         .is_some_and(|v| v == 0)
 }
 
-/// The one line of `uid_map` the agent must see: [`AGENT_ID`] inside, one non-root user outside.
-fn uid_map_is_unprivileged(map: &str) -> bool {
-    let lines: Vec<Vec<&str>> = map
-        .lines()
+/// What the agent sees of its own user: its `/proc/self/status` uid is [`AGENT_ID`] and its
+/// `uid_map` is one line mapping exactly that one id. The outer field of that line is relative to
+/// bubblewrap's own outer namespace (bwrap nests two user namespaces for an unprivileged launch),
+/// so it reads 0 whoever launched it and cannot tell a root launch apart; that is refused before
+/// the probe, by [`runs_as_root`].
+fn probe_shows_agent_user(out: &str) -> bool {
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let uid_ok = lines.next() == Some(AGENT_ID);
+    let map: Vec<&str> = lines
+        .next()
         .map(|l| l.split_whitespace().collect())
-        .filter(|f: &Vec<&str>| !f.is_empty())
-        .collect();
-    matches!(lines.as_slice(), [f] if f.len() == 3
-        && f[0] == AGENT_ID
-        && f[1].parse::<u32>().is_ok_and(|outer| outer != 0)
-        && f[2] == "1")
+        .unwrap_or_default();
+    uid_ok
+        && lines.next().is_none()
+        && map.len() == 3
+        && map[0] == AGENT_ID
+        && map[1].parse::<u32>().is_ok()
+        && map[2] == "1"
 }
 
 fn probe_user(exe: &Path) -> Result<(), String> {
-    let script = "while read a b c; do echo $a $b $c; done < /proc/self/uid_map";
+    let script = "while read k v rest; do case $k in Uid:) echo $v;; esac; done < /proc/self/status; while read a b c; do echo $a $b $c; done < /proc/self/uid_map";
     let mut a: Vec<OsString> = Vec::new();
     for x in [
         "--unshare-all",
@@ -626,7 +633,7 @@ fn probe_user(exe: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("the agent sandbox probe could not start: {e}"))?;
-    if out.status.success() && uid_map_is_unprivileged(&String::from_utf8_lossy(&out.stdout)) {
+    if out.status.success() && probe_shows_agent_user(&String::from_utf8_lossy(&out.stdout)) {
         Ok(())
     } else {
         Err(format!(
@@ -679,18 +686,18 @@ mod tests {
     }
 
     #[test]
-    fn only_one_unprivileged_mapping_passes() {
-        assert!(uid_map_is_unprivileged(
-            "     65534       1000          1\n"
-        ));
+    fn the_probe_needs_the_agent_uid_and_one_single_id_mapping() {
+        // What bwrap shows inside for an unprivileged launch (measured on a build host).
+        assert!(probe_shows_agent_user("65534\n65534 0 1\n"));
         for bad in [
-            "     65534          0          1\n",
-            "         0       1000          1\n",
-            "     65534       1000          2\n",
-            "     65534       1000          1\n         0          0          1\n",
+            "0\n65534 0 1\n",
+            "65534\n0 0 4294967295\n",
+            "65534\n65534 0 2\n",
+            "65534\n65534 0 1\n0 0 1\n",
+            "65534\n",
             "",
         ] {
-            assert!(!uid_map_is_unprivileged(bad), "{bad:?}");
+            assert!(!probe_shows_agent_user(bad), "{bad:?}");
         }
     }
 
