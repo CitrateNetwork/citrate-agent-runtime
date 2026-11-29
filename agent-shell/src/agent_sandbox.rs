@@ -5,9 +5,10 @@
 //!
 //! - **Writes** only in the session worktree, its scratch HOME, the harness's own state folders,
 //!   and (for a git worktree) the worktree's admin folder in the shared repository
-//!   (`<repo>/.git/worktrees/<id>`, where git keeps this session's index and HEAD).
+//!   (`<repo>/.git/worktrees/<id>`; its pointer files, `HEAD` and the index stay read only).
 //! - **Reads** of those, the system and toolchain folders a program needs to start
-//!   ([`crate::sandbox::MACOS_SYSTEM_READ`], [`crate::sandbox::LINUX_SYSTEM_READ`]), the extra read
+//!   ([`crate::sandbox::MACOS_SYSTEM_READ`] less `/dev`, [`crate::sandbox::LINUX_SYSTEM_READ`];
+//!   on macOS only the device nodes in [`MACOS_DEVICE_READ`]), the extra read
 //!   roots the caller names (the harness install, toolchains), and the shared git folder
 //!   (`<repo>/.git`), read only.
 //! - **Never**: the member's other files, the keychain, the wallet vault, node data or Citrate app
@@ -23,31 +24,40 @@
 //!   replaced, moved or linked over: a pointer aimed at an agent-made git folder would make Core's
 //!   own git (outside the sandbox) read agent-written config. On macOS no `.git` anywhere in the
 //!   worktree can be written (case-insensitively), so the agent cannot `git init` there either.
-//! - The admin folder's `commondir`, `gitdir`, `config.worktree` and `locked` cannot be written.
+//! - The admin folder's `commondir`, `gitdir`, `config.worktree`, `locked`, `HEAD` and index
+//!   cannot be written.
 //! - The shared git folder is read only: its config, hooks, refs and objects included. A git
 //!   commit inside the sandbox therefore fails; the session's changes stay in the worktree for
 //!   Core to review and keep at close (L1-WP04).
-//! - No hook file other than git's own `*.sample` files, and no removing, moving or linking over
-//!   a hooks folder, anywhere in the writable folders.
+//! - macOS: no hook file other than git's own `*.sample` files, and no removing, moving or
+//!   linking over a hooks folder, anywhere in the writable folders. Linux: hooks folders that
+//!   exist at launch in the scratch HOME and state folders are read only; a repository the agent
+//!   creates later inside its own folders can hold hooks (Core runs git only in the worktree and
+//!   the shared repository, with hooks off on its command line).
 //! - `.env*` files are neither readable nor writable, except `.env.example` and `.env.sample`
-//!   (macOS: at any depth and in any letter case; Linux: the ones at the top of the worktree when
-//!   the session starts are masked).
+//!   (macOS: at any depth and in any letter case; Linux: only the ones at the top of the worktree
+//!   when the session starts; nested ones are not masked).
 //!
 //! Backends: macOS Seatbelt (`sandbox-exec`, a `(deny default)` profile with every path passed
 //! as a `-D` parameter, never spliced into the profile text) and Linux bubblewrap (fresh
-//! namespaces with networking unshared, a new session so the agent cannot push input into a
-//! terminal, `--die-with-parent`, and only the session folders bound writable). Windows has no
-//! backend until L2-WP11b (AppContainer, ADR-2026-11-28): `agent_command` is never reached
+//! namespaces with networking unshared, a user namespace in which the agent is [`AGENT_ID`] inside
+//! and the member's own non-root user outside (the launch is refused where that cannot be set up,
+//! and always while Core runs as root), every capability dropped, a
+//! read-only `/proc`, only the named `/etc` files ([`crate::sandbox::LINUX_ETC_READ`]), a new
+//! session so the agent cannot push input into a terminal, `--die-with-parent`, and only the
+//! session folders bound writable). Windows has no
+//! backend until L2-WP11b (AppContainer, ADR-2026-11-28): [`agent_command`] is never reached
 //! there because [`crate::sandbox::detect`] reports the backend unavailable.
 //!
 //! Every check in [`AgentSandboxSpec::validate`] runs before anything starts; a spec that fails
 //! one is refused (fail closed).
-//!
-//! This part holds the spec and its checks. The Seatbelt and bubblewrap backends that enforce it
-//! (`agent_command`) follow in the next part; nothing calls this module yet.
 
-use crate::sandbox::{Backend, SandboxSummary};
+use crate::sandbox::{
+    Backend, SandboxSummary, LINUX_ETC_READ, LINUX_SYSTEM_READ, MACOS_SYSTEM_READ,
+};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 /// A git worktree's link to the shared repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +88,21 @@ pub struct AgentSandboxSpec {
     /// Where the agent starts: inside `worktree`.
     pub cwd: PathBuf,
 }
+
+/// Admin-folder files that point git somewhere else, name the session's branch (`HEAD`) or hold
+/// its index; never writable from the sandbox. (Core keeps the session's branch from its own record
+/// at close, never from `HEAD`.)
+const ADMIN_PROTECTED: &[&str] = &[
+    "commondir",
+    "gitdir",
+    "config.worktree",
+    "locked",
+    "HEAD",
+    "index",
+];
+
+/// The unprivileged user and group the agent is inside the Linux sandbox (`nobody`).
+pub const AGENT_ID: &str = "65534";
 
 fn is_canonical_existing(p: &Path) -> bool {
     p.is_absolute() && std::fs::canonicalize(p).map(|c| c == p).unwrap_or(false)
@@ -245,10 +270,399 @@ fn check_pointer(worktree: &Path, admin: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+// ------------------------------------------------------------------------------------------
+// Seatbelt
+// ------------------------------------------------------------------------------------------
+
+/// The system folders the agent reads on macOS: the per-command set less `/dev`. A whole session
+/// gets only the device nodes below, never the folder, so the member's terminal devices
+/// (`/dev/ttys*`, which the member's own processes can open) stay out of reach.
+fn macos_system_read() -> impl Iterator<Item = &'static str> {
+    MACOS_SYSTEM_READ.iter().copied().filter(|p| *p != "/dev")
+}
+
+/// The device nodes the agent may read on macOS (fixed names, never a caller's path).
+pub const MACOS_DEVICE_READ: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/dtracehelper",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+];
+
+/// A case-insensitive regex for a fixed ASCII name (never for a caller's path).
+fn ci(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+            } else if c == '.' {
+                "\\.".to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The Seatbelt profile for `spec`. Parameters: `Y<i>` system read set, `R<i>` read roots, `C`
+/// shared git folder, `W` worktree, `S` scratch HOME, `T<i>` state folders, `A` admin folder,
+/// `D<i>` deny roots. No path ever appears in the text.
+pub fn agent_seatbelt_profile(spec: &AgentSandboxSpec) -> String {
+    let mut p = String::from("(version 1)\n(deny default)\n");
+    p.push_str("(allow process-fork)\n(allow process-exec)\n");
+    p.push_str("(allow signal (target same-sandbox))\n(allow sysctl-read)\n");
+    p.push_str("(allow file-read-metadata)\n");
+    p.push_str(
+        "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.logger\"))\n",
+    );
+    p.push_str(
+        "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))\n",
+    );
+    p.push_str("(allow file-read* (literal \"/\")");
+    for i in 0..macos_system_read().count() {
+        p.push_str(&format!(" (subpath (param \"Y{i}\"))"));
+    }
+    for d in MACOS_DEVICE_READ {
+        p.push_str(&format!(" (literal \"{d}\")"));
+    }
+    // The process's own descriptors (`/dev/fd/<n>`): a duplicate of what it already holds.
+    p.push_str(" (subpath \"/dev/fd\"))\n");
+    if !spec.read_roots.is_empty() || spec.git.is_some() {
+        p.push_str("(allow file-read*");
+        for i in 0..spec.read_roots.len() {
+            p.push_str(&format!(" (subpath (param \"R{i}\"))"));
+        }
+        if spec.git.is_some() {
+            p.push_str(" (subpath (param \"C\"))");
+        }
+        p.push_str(")\n");
+    }
+    p.push_str("(allow file-read* file-write* (subpath (param \"W\")) (subpath (param \"S\"))");
+    for i in 0..spec.state_dirs.len() {
+        p.push_str(&format!(" (subpath (param \"T{i}\"))"));
+    }
+    if spec.git.is_some() {
+        p.push_str(" (subpath (param \"A\"))");
+    }
+    p.push_str(")\n");
+    p.push_str(
+        "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\"))\n",
+    );
+    p.push_str("(allow file-ioctl (literal \"/dev/dtracehelper\"))\n");
+    // Protections: Seatbelt applies the last matching rule, so these follow every allow.
+    let git = ci(".git");
+    p.push_str(&format!(
+        "(deny file-write* (require-all (subpath (param \"W\")) (regex #\"/{git}(/|$)\")))\n"
+    ));
+    if spec.git.is_some() {
+        let names: Vec<String> = ADMIN_PROTECTED.iter().map(|n| ci(n)).collect();
+        p.push_str(&format!(
+            "(deny file-write* (require-all (subpath (param \"A\")) (regex #\"/({})$\")))\n",
+            names.join("|")
+        ));
+    }
+    let hooks = format!("/{git}/{}", ci("hooks"));
+    p.push_str(&format!(
+        "(deny file-write* (require-all (regex #\"{hooks}/[^/]+$\") (require-not (regex #\"\\.{}$\"))))\n",
+        ci("sample")
+    ));
+    p.push_str(&format!("(deny file-write-unlink (regex #\"{hooks}$\"))\n"));
+    p.push_str(&format!(
+        "(deny file-write-create (require-all (regex #\"{hooks}$\") (vnode-type SYMLINK)))\n"
+    ));
+    let env = ci(".env");
+    p.push_str(&format!(
+        "(deny file-read* file-write* (require-all (regex #\"/{env}[^/]*$\") (require-not (regex #\"/{env}\\.({}|{})$\"))))\n",
+        ci("example"),
+        ci("sample")
+    ));
+    for i in 0..spec.deny_roots.len() {
+        p.push_str(&format!(
+            "(deny file-read* file-write* (subpath (param \"D{i}\")))\n"
+        ));
+    }
+    p
+}
+
+/// The `sandbox-exec` argv (after the executable) for `program args` under `spec`.
+pub fn agent_seatbelt_command(
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec!["-p".into(), agent_seatbelt_profile(spec).into()];
+    let mut param = |k: String, v: &Path| {
+        let mut s = OsString::from(format!("{k}="));
+        s.push(v.as_os_str());
+        a.push("-D".into());
+        a.push(s);
+    };
+    for (i, y) in macos_system_read().enumerate() {
+        param(format!("Y{i}"), Path::new(y));
+    }
+    for (i, r) in spec.read_roots.iter().enumerate() {
+        param(format!("R{i}"), r);
+    }
+    if let Some(g) = &spec.git {
+        param("C".to_string(), &g.common_dir);
+        param("A".to_string(), &g.admin_dir);
+    }
+    param("W".to_string(), &spec.worktree);
+    param("S".to_string(), &spec.scratch_home);
+    for (i, t) in spec.state_dirs.iter().enumerate() {
+        param(format!("T{i}"), t);
+    }
+    for (i, d) in spec.deny_roots.iter().enumerate() {
+        param(format!("D{i}"), d);
+    }
+    a.push(program.as_os_str().to_owned());
+    a.extend(args.iter().map(OsString::from));
+    a
+}
+
+// ------------------------------------------------------------------------------------------
+// bubblewrap
+// ------------------------------------------------------------------------------------------
+
+/// The `bwrap` argv (after the executable) for `program args` under `spec`.
+pub fn agent_bwrap_command(
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    let mut push = |xs: &[&std::ffi::OsStr]| a.extend(xs.iter().map(|x| x.to_os_string()));
+    push(&[
+        "--unshare-all".as_ref(),
+        // Always a user namespace, with the agent as an unprivileged user inside, whoever starts
+        // it; and no capability inside.
+        "--unshare-user".as_ref(),
+        "--uid".as_ref(),
+        AGENT_ID.as_ref(),
+        "--gid".as_ref(),
+        AGENT_ID.as_ref(),
+        "--cap-drop".as_ref(),
+        "ALL".as_ref(),
+        "--die-with-parent".as_ref(),
+        "--new-session".as_ref(),
+        "--dev".as_ref(),
+        "/dev".as_ref(),
+        "--proc".as_ref(),
+        "/proc".as_ref(),
+        "--remount-ro".as_ref(),
+        "/proc".as_ref(),
+        "--tmpfs".as_ref(),
+        "/tmp".as_ref(),
+    ]);
+    let mut bound: Vec<&Path> = Vec::new();
+    for y in LINUX_SYSTEM_READ.iter().chain(LINUX_ETC_READ) {
+        push(&["--ro-bind-try".as_ref(), y.as_ref(), y.as_ref()]);
+        bound.push(Path::new(y));
+    }
+    for r in &spec.read_roots {
+        push(&["--ro-bind".as_ref(), r.as_os_str(), r.as_os_str()]);
+        bound.push(r);
+    }
+    if let Some(g) = &spec.git {
+        push(&[
+            "--ro-bind".as_ref(),
+            g.common_dir.as_os_str(),
+            g.common_dir.as_os_str(),
+        ]);
+        bound.push(&g.common_dir);
+    }
+    let writes = spec.write_roots();
+    for w in &writes {
+        push(&["--bind".as_ref(), w.as_os_str(), w.as_os_str()]);
+    }
+    // Protections go after the writable binds, so they sit on top of them.
+    let ptr = spec.worktree.join(".git");
+    if std::fs::symlink_metadata(&ptr).is_ok() {
+        push(&["--ro-bind".as_ref(), ptr.as_os_str(), ptr.as_os_str()]);
+    }
+    if let Some(g) = &spec.git {
+        for name in ADMIN_PROTECTED {
+            let f = g.admin_dir.join(name);
+            if std::fs::symlink_metadata(&f).is_ok() {
+                push(&["--ro-bind".as_ref(), f.as_os_str(), f.as_os_str()]);
+            } else if *name == "config.worktree" {
+                // Missing: an empty read-only stand-in, so the agent cannot create one.
+                push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), f.as_os_str()]);
+            }
+        }
+    }
+    // Hooks folders of repositories in the other writable folders (the worktree's `.git` is
+    // read only as a whole above). Only a real folder is masked; a link is never followed.
+    for w in writes.iter().filter(|w| **w != spec.worktree) {
+        let hooks = w.join(".git/hooks");
+        if std::fs::symlink_metadata(&hooks).is_ok_and(|m| m.is_dir()) {
+            push(&["--ro-bind".as_ref(), hooks.as_os_str(), hooks.as_os_str()]);
+        }
+    }
+    for f in crate::sandbox::env_files(std::slice::from_ref(&spec.worktree)) {
+        push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), f.as_os_str()]);
+    }
+    for d in &spec.deny_roots {
+        let visible = bound.iter().any(|b| within(d, b)) || writes.iter().any(|w| within(d, w));
+        if !visible {
+            continue; // never bound: it does not exist inside the sandbox
+        }
+        if d.is_dir() {
+            push(&["--tmpfs".as_ref(), d.as_os_str()]);
+            push(&["--remount-ro".as_ref(), d.as_os_str()]);
+        } else {
+            push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), d.as_os_str()]);
+        }
+    }
+    push(&["--chdir".as_ref(), spec.cwd.as_os_str(), "--".as_ref()]);
+    a.push(program.as_os_str().to_owned());
+    a.extend(args.iter().map(OsString::from));
+    a
+}
+
+/// Whether the agent sandbox works on this machine as [`agent_command`] starts it. Never while
+/// this process runs as root: the sandbox is built for the member's own unprivileged user, and a
+/// user namespace started by root maps the agent back to root outside. On Linux a probe in the
+/// same namespaces must then show the agent as [`AGENT_ID`] inside, mapped to a non-root user
+/// outside (`/proc/self/uid_map`), so a machine where bubblewrap cannot set that up reports the
+/// backend unavailable, with the reason, instead of running the agent with more authority. The
+/// Linux probe runs once per process.
+pub fn agent_backend_check(backend: &Backend) -> Result<(), String> {
+    static LINUX: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    if runs_as_root() {
+        return Err("HIC-3 is not available while Core runs as root".to_string());
+    }
+    match backend {
+        Backend::Seatbelt { .. } => Ok(()),
+        Backend::Bwrap { exe } => LINUX.get_or_init(|| probe_user(exe)).clone(),
+    }
+}
+
+/// This process's effective user is root.
+fn runs_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The one line of `uid_map` the agent must see: [`AGENT_ID`] inside, one non-root user outside.
+fn uid_map_is_unprivileged(map: &str) -> bool {
+    let lines: Vec<Vec<&str>> = map
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .filter(|f: &Vec<&str>| !f.is_empty())
+        .collect();
+    matches!(lines.as_slice(), [f] if f.len() == 3
+        && f[0] == AGENT_ID
+        && f[1].parse::<u32>().is_ok_and(|outer| outer != 0)
+        && f[2] == "1")
+}
+
+fn probe_user(exe: &Path) -> Result<(), String> {
+    let script = "while read a b c; do echo $a $b $c; done < /proc/self/uid_map";
+    let mut a: Vec<OsString> = Vec::new();
+    for x in [
+        "--unshare-all",
+        "--unshare-user",
+        "--uid",
+        AGENT_ID,
+        "--gid",
+        AGENT_ID,
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--remount-ro",
+        "/proc",
+    ] {
+        a.push(x.into());
+    }
+    for y in LINUX_SYSTEM_READ {
+        a.extend(["--ro-bind-try".into(), (*y).into(), (*y).into()]);
+    }
+    a.extend(["--".into(), "/bin/sh".into(), "-c".into(), script.into()]);
+    let out = Command::new(exe)
+        .args(a)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("the agent sandbox probe could not start: {e}"))?;
+    if out.status.success() && uid_map_is_unprivileged(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "bubblewrap cannot run the agent as an unprivileged user here (user namespaces may be restricted): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// The command that starts the agent `program args` inside the sandbox. Refuses before anything
+/// starts if the spec fails [`AgentSandboxSpec::validate`], `program` is not absolute, or the
+/// backend cannot run the agent as an unprivileged user ([`agent_backend_check`]). The
+/// caller sets the environment (cleared, plus [`AgentSandboxSpec::base_env`]), stdio and process
+/// group on the returned command; `program` must be inside a readable root.
+pub fn agent_command(
+    backend: &Backend,
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+) -> Result<Command, String> {
+    spec.validate()?;
+    if !program.is_absolute() {
+        return Err("refused: the agent program must be an absolute path".to_string());
+    }
+    agent_backend_check(backend).map_err(|e| format!("refused: {e}"))?;
+    let (exe, argv) = match backend {
+        Backend::Seatbelt { exe } => (exe, agent_seatbelt_command(spec, program, args)),
+        Backend::Bwrap { exe } => (exe, agent_bwrap_command(spec, program, args)),
+    };
+    let mut c = Command::new(exe);
+    c.args(argv).current_dir(&spec.cwd);
+    Ok(c)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_one_unprivileged_mapping_passes() {
+        assert!(uid_map_is_unprivileged(
+            "     65534       1000          1\n"
+        ));
+        for bad in [
+            "     65534          0          1\n",
+            "         0       1000          1\n",
+            "     65534       1000          2\n",
+            "     65534       1000          1\n         0          0          1\n",
+            "",
+        ] {
+            assert!(!uid_map_is_unprivileged(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ci_matches_both_cases_and_escapes_dots() {
+        assert_eq!(ci(".git"), "\\.[gG][iI][tT]");
+        assert_eq!(ci("config.worktree").matches('[').count(), 14);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn plain_absolute_refuses_root_and_dot_parts() {
         assert!(!is_plain_absolute(Path::new("/")));

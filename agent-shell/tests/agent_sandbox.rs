@@ -1,11 +1,16 @@
 //! L2-WP09 red-green suite: the OS sandbox around a whole agent process (not one command).
 //!
-//! This part: the spec is checked before anything starts. The profile, argv and live tests come
-//! with the backends.
+//! The spec checks, profile and argv tests run everywhere on Unix. The live runs (real programs
+//! inside each backend, with CI jobs on macOS and Linux) come in the next part.
 #![cfg(unix)]
 
-use citrate_agent_shell::agent_sandbox::{AgentSandboxSpec, GitLink};
-use std::path::PathBuf;
+use citrate_agent_shell::agent_sandbox::{
+    agent_bwrap_command, agent_command, agent_seatbelt_command, agent_seatbelt_profile,
+    AgentSandboxSpec, GitLink,
+};
+use citrate_agent_shell::sandbox::Backend;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 /// A session layout like Core's: `ws/` (the member's repository, with `.git/`), the session
 /// worktree at `ws/.citrate/worktrees/s1` (its `.git` is a pointer file), the worktree admin
@@ -75,6 +80,10 @@ impl Fx {
             cwd: self.wt(),
         }
     }
+}
+
+fn strs(a: &[OsString]) -> Vec<String> {
+    a.iter().map(|x| x.to_string_lossy().into_owned()).collect()
 }
 
 // ------------------------------------------------------------------------------------------
@@ -150,4 +159,179 @@ fn the_root_folder_is_never_a_root() {
     let mut s = fx.spec();
     s.read_roots = vec![PathBuf::from("/")];
     assert!(s.validate().is_err());
+}
+
+// ------------------------------------------------------------------------------------------
+// Profile and argv shape
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn seatbelt_profile_denies_by_default_and_never_allows_network() {
+    let fx = Fx::new();
+    let p = agent_seatbelt_profile(&fx.spec());
+    assert!(p.starts_with("(version 1)\n(deny default)\n"), "{p}");
+    assert!(!p.contains("network"), "no network rule of any kind: {p}");
+    assert!(
+        !p.contains(&fx.base.display().to_string()),
+        "paths never enter the profile text"
+    );
+}
+
+#[test]
+fn seatbelt_denials_come_after_every_allow() {
+    // Seatbelt: the last matching rule wins, so every protection follows the allows.
+    let fx = Fx::new();
+    let p = agent_seatbelt_profile(&fx.spec());
+    let last_allow = p.rfind("(allow ").expect("allow");
+    for deny in [
+        "(deny file-read* file-write* (subpath (param \"D0\")))",
+        "(deny file-write* (require-all (subpath (param \"W\"))",
+        "(deny file-write* (require-all (subpath (param \"A\"))",
+    ] {
+        let at = p
+            .find(deny)
+            .unwrap_or_else(|| panic!("missing {deny}\n{p}"));
+        assert!(at > last_allow, "{deny} must follow the last allow\n{p}");
+    }
+}
+
+#[test]
+fn seatbelt_reads_named_device_nodes_not_the_device_folder() {
+    let fx = Fx::new();
+    let a = strs(&agent_seatbelt_command(
+        &fx.spec(),
+        Path::new("/bin/sh"),
+        &[],
+    ));
+    assert!(
+        !a.iter().any(|x| x.starts_with('Y') && x.ends_with("=/dev")),
+        "the whole /dev folder is never readable: {a:?}"
+    );
+    let p = agent_seatbelt_profile(&fx.spec());
+    assert!(p.contains("(literal \"/dev/urandom\")"), "{p}");
+    assert!(!p.contains("ttys") && !p.contains("ptmx"), "{p}");
+}
+
+#[test]
+fn seatbelt_argv_passes_every_path_as_a_parameter() {
+    let fx = Fx::new();
+    let a = strs(&agent_seatbelt_command(
+        &fx.spec(),
+        Path::new("/bin/sh"),
+        &["-c".into(), "true".into()],
+    ));
+    assert_eq!(a[0], "-p");
+    let has = |k: &str, v: &Path| a.contains(&format!("{k}={}", v.display()));
+    assert!(has("W", &fx.wt()));
+    assert!(has("S", &fx.p("home")));
+    assert!(has("T0", &fx.p("state")));
+    assert!(has("R0", &fx.p("tools")));
+    assert!(has("C", &fx.p("ws/.git")));
+    assert!(has("A", &fx.p("ws/.git/worktrees/s1")));
+    assert!(has("D0", &fx.p("appdata")));
+    assert_eq!(&a[a.len() - 3..], &["/bin/sh", "-c", "true"]);
+}
+
+#[test]
+fn bwrap_isolates_network_and_binds_only_session_folders_writable() {
+    let fx = Fx::new();
+    let a = strs(&agent_bwrap_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    for flag in ["--unshare-all", "--die-with-parent", "--new-session"] {
+        assert!(a.iter().any(|x| x == flag), "{flag} missing: {a:?}");
+    }
+    assert!(
+        a.windows(2).any(|w| w[0] == "--cap-drop" && w[1] == "ALL"),
+        "{a:?}"
+    );
+    // Always a user namespace with the agent unprivileged inside, and a read-only /proc.
+    assert!(
+        a.windows(5)
+            .any(|w| w == ["--unshare-user", "--uid", "65534", "--gid", "65534"]),
+        "{a:?}"
+    );
+    assert!(
+        a.windows(4)
+            .any(|w| w == ["--proc", "/proc", "--remount-ro", "/proc"]),
+        "{a:?}"
+    );
+    // Of /etc only named files; never the folder, shadow files or SSH host keys.
+    for never in [
+        "/etc",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/ssh",
+        "/etc/sudoers",
+    ] {
+        assert!(!a.iter().any(|x| x == never), "{never} is bound: {a:?}");
+    }
+    assert!(a.iter().any(|x| x == "/etc/passwd"), "{a:?}");
+    assert!(!a.iter().any(|x| x == "--share-net"), "{a:?}");
+    let writable: Vec<String> = a
+        .windows(3)
+        .filter(|w| w[0] == "--bind")
+        .map(|w| w[1].clone())
+        .collect();
+    let want: Vec<String> = [
+        fx.p("ws/.git/worktrees/s1"),
+        fx.wt(),
+        fx.p("home"),
+        fx.p("state"),
+    ]
+    .iter()
+    .map(|p| p.display().to_string())
+    .collect();
+    assert_eq!(writable, want, "{a:?}");
+}
+
+#[test]
+fn bwrap_protections_sit_on_top_of_the_writable_binds() {
+    let fx = Fx::new();
+    let a = strs(&agent_bwrap_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    let pos = |flag: &str, path: &Path| {
+        let p = path.display().to_string();
+        a.windows(3)
+            .position(|w| w[0] == flag && w[2] == p)
+            .unwrap_or_else(|| panic!("{flag} {p} missing: {a:?}"))
+    };
+    let last_bind = pos("--bind", &fx.p("state"));
+    assert!(pos("--ro-bind", &fx.wt().join(".git")) > last_bind);
+    let admin = fx.p("ws/.git/worktrees/s1");
+    assert!(pos("--ro-bind", &admin.join("commondir")) > last_bind);
+    assert!(pos("--ro-bind", &admin.join("gitdir")) > last_bind);
+    assert!(pos("--ro-bind", &admin.join("HEAD")) > last_bind);
+    // The shared git folder is read-only, bound before the admin folder that sits inside it.
+    assert!(pos("--ro-bind", &fx.p("ws/.git")) < pos("--bind", &admin));
+}
+
+#[test]
+fn bwrap_masks_denied_folders_inside_bound_folders() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.read_roots = vec![fx.p("tools"), fx.p("other")];
+    s.deny_roots = vec![fx.p("other")];
+    assert!(
+        s.validate().is_err(),
+        "a read root that is itself denied is refused"
+    );
+    let mut s = fx.spec();
+    s.read_roots = vec![fx.p("appdata")];
+    s.deny_roots = vec![fx.p("appdata/wallet")];
+    s.validate().expect("valid");
+    let a = strs(&agent_bwrap_command(&s, Path::new("/bin/sh"), &[]));
+    let wallet = fx.p("appdata/wallet").display().to_string();
+    assert!(
+        a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == wallet),
+        "{a:?}"
+    );
+}
+
+#[test]
+fn agent_command_refuses_an_invalid_spec_before_anything_starts() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.cwd = fx.p("other");
+    let b = Backend::Bwrap {
+        exe: PathBuf::from("/usr/bin/bwrap"),
+    };
+    assert!(agent_command(&b, &s, Path::new("/bin/sh"), &[]).is_err());
 }
