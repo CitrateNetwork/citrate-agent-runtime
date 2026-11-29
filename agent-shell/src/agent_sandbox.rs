@@ -529,12 +529,16 @@ pub fn agent_bwrap_command(
 /// user namespace started by root maps the agent back to root outside. On Linux a probe in the
 /// same namespaces must then show the agent as [`AGENT_ID`] inside, mapped to a non-root user
 /// outside (`/proc/self/uid_map`), so a machine where bubblewrap cannot set that up reports the
-/// backend unavailable, with the reason, instead of running the agent with more authority. The
-/// Linux probe runs once per process.
+/// backend unavailable, with the reason, instead of running the agent with more authority. Never
+/// either while this Linux process holds an effective capability. The Linux probe runs once per
+/// process.
 pub fn agent_backend_check(backend: &Backend) -> Result<(), String> {
     static LINUX: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     if runs_as_root() {
         return Err("HIC-3 is not available while Core runs as root".to_string());
+    }
+    if holds_capabilities() {
+        return Err("HIC-3 is not available while Core holds Linux capabilities".to_string());
     }
     match backend {
         Backend::Seatbelt { .. } => Ok(()),
@@ -553,6 +557,27 @@ fn runs_as_root() -> bool {
     {
         false
     }
+}
+
+/// This process holds an effective Linux capability (a non-root process can, for example through
+/// file capabilities). Read from `/proc/self/status`; an unreadable status counts as holding one.
+fn holds_capabilities() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    match std::fs::read_to_string("/proc/self/status") {
+        Ok(status) => !cap_eff_is_zero(&status),
+        Err(_) => true,
+    }
+}
+
+/// The `CapEff:` line of a `/proc/<pid>/status` is all zeros. A missing line counts as not zero.
+fn cap_eff_is_zero(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        .is_some_and(|v| v == 0)
 }
 
 /// The one line of `uid_map` the agent must see: [`AGENT_ID`] inside, one non-root user outside.
@@ -639,6 +664,19 @@ pub fn agent_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_all_zero_cap_eff_counts_as_no_capability() {
+        assert!(cap_eff_is_zero("Name:\tx\nCapEff:\t0000000000000000\n"));
+        for bad in [
+            "CapEff:\t0000000000000400\n",
+            "CapEff:\t000001ffffffffff\n",
+            "CapEff:\tzz\n",
+            "Name:\tx\n",
+        ] {
+            assert!(!cap_eff_is_zero(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn only_one_unprivileged_mapping_passes() {
