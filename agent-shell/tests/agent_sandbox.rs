@@ -201,6 +201,19 @@ fn seatbelt_denials_come_after_every_allow() {
 }
 
 #[test]
+fn seatbelt_reads_named_device_nodes_not_the_device_folder() {
+    let fx = Fx::new();
+    let a = strs(&agent_seatbelt_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    assert!(
+        !a.iter().any(|x| x.starts_with('Y') && x.ends_with("=/dev")),
+        "the whole /dev folder is never readable: {a:?}"
+    );
+    let p = agent_seatbelt_profile(&fx.spec());
+    assert!(p.contains("(literal \"/dev/urandom\")"), "{p}");
+    assert!(!p.contains("ttys") && !p.contains("ptmx"), "{p}");
+}
+
+#[test]
 fn seatbelt_argv_passes_every_path_as_a_parameter() {
     let fx = Fx::new();
     let a = strs(&agent_seatbelt_command(
