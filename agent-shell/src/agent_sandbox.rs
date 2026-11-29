@@ -37,17 +37,16 @@
 //! as a `-D` parameter, never spliced into the profile text) and Linux bubblewrap (fresh
 //! namespaces with networking unshared, a new session so the agent cannot push input into a
 //! terminal, `--die-with-parent`, and only the session folders bound writable). Windows has no
-//! backend until L2-WP11b (AppContainer, ADR-2026-11-28): `agent_command` is never reached
+//! backend until L2-WP11b (AppContainer, ADR-2026-11-28): [`agent_command`] is never reached
 //! there because [`crate::sandbox::detect`] reports the backend unavailable.
 //!
 //! Every check in [`AgentSandboxSpec::validate`] runs before anything starts; a spec that fails
 //! one is refused (fail closed).
-//!
-//! This part holds the spec and its checks. The Seatbelt and bubblewrap backends that enforce it
-//! (`agent_command`) follow in the next part; nothing calls this module yet.
 
-use crate::sandbox::{Backend, SandboxSummary};
+use crate::sandbox::{Backend, SandboxSummary, LINUX_SYSTEM_READ, MACOS_SYSTEM_READ};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 /// A git worktree's link to the shared repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +77,9 @@ pub struct AgentSandboxSpec {
     /// Where the agent starts: inside `worktree`.
     pub cwd: PathBuf,
 }
+
+/// Admin-folder files that point git somewhere else; never writable from the sandbox.
+const ADMIN_PROTECTED: &[&str] = &["commondir", "gitdir", "config.worktree", "locked"];
 
 fn is_canonical_existing(p: &Path) -> bool {
     p.is_absolute() && std::fs::canonicalize(p).map(|c| c == p).unwrap_or(false)
@@ -245,9 +247,258 @@ fn check_pointer(worktree: &Path, admin: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------
+// Seatbelt
+// ------------------------------------------------------------------------------------------
+
+/// A case-insensitive regex for a fixed ASCII name (never for a caller's path).
+fn ci(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+            } else if c == '.' {
+                "\\.".to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The Seatbelt profile for `spec`. Parameters: `Y<i>` system read set, `R<i>` read roots, `C`
+/// shared git folder, `W` worktree, `S` scratch HOME, `T<i>` state folders, `A` admin folder,
+/// `D<i>` deny roots. No path ever appears in the text.
+pub fn agent_seatbelt_profile(spec: &AgentSandboxSpec) -> String {
+    let mut p = String::from("(version 1)\n(deny default)\n");
+    p.push_str("(allow process-fork)\n(allow process-exec)\n");
+    p.push_str("(allow signal (target same-sandbox))\n(allow sysctl-read)\n");
+    p.push_str("(allow file-read-metadata)\n");
+    p.push_str(
+        "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.logger\"))\n",
+    );
+    p.push_str(
+        "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))\n",
+    );
+    p.push_str("(allow file-read* (literal \"/\")");
+    for i in 0..MACOS_SYSTEM_READ.len() {
+        p.push_str(&format!(" (subpath (param \"Y{i}\"))"));
+    }
+    p.push_str(")\n");
+    if !spec.read_roots.is_empty() || spec.git.is_some() {
+        p.push_str("(allow file-read*");
+        for i in 0..spec.read_roots.len() {
+            p.push_str(&format!(" (subpath (param \"R{i}\"))"));
+        }
+        if spec.git.is_some() {
+            p.push_str(" (subpath (param \"C\"))");
+        }
+        p.push_str(")\n");
+    }
+    p.push_str("(allow file-read* file-write* (subpath (param \"W\")) (subpath (param \"S\"))");
+    for i in 0..spec.state_dirs.len() {
+        p.push_str(&format!(" (subpath (param \"T{i}\"))"));
+    }
+    if spec.git.is_some() {
+        p.push_str(" (subpath (param \"A\"))");
+    }
+    p.push_str(")\n");
+    p.push_str(
+        "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n",
+    );
+    p.push_str("(allow file-ioctl (literal \"/dev/dtracehelper\"))\n");
+    // Protections: Seatbelt applies the last matching rule, so these follow every allow.
+    let git = ci(".git");
+    p.push_str(&format!(
+        "(deny file-write* (require-all (subpath (param \"W\")) (regex #\"/{git}(/|$)\")))\n"
+    ));
+    if spec.git.is_some() {
+        let names: Vec<String> = ADMIN_PROTECTED.iter().map(|n| ci(n)).collect();
+        p.push_str(&format!(
+            "(deny file-write* (require-all (subpath (param \"A\")) (regex #\"/({})$\")))\n",
+            names.join("|")
+        ));
+    }
+    let hooks = format!("/{git}/{}", ci("hooks"));
+    p.push_str(&format!(
+        "(deny file-write* (require-all (regex #\"{hooks}/[^/]+$\") (require-not (regex #\"\\.{}$\"))))\n",
+        ci("sample")
+    ));
+    p.push_str(&format!("(deny file-write-unlink (regex #\"{hooks}$\"))\n"));
+    p.push_str(&format!(
+        "(deny file-write-create (require-all (regex #\"{hooks}$\") (vnode-type SYMLINK)))\n"
+    ));
+    let env = ci(".env");
+    p.push_str(&format!(
+        "(deny file-read* file-write* (require-all (regex #\"/{env}[^/]*$\") (require-not (regex #\"/{env}\\.({}|{})$\"))))\n",
+        ci("example"),
+        ci("sample")
+    ));
+    for i in 0..spec.deny_roots.len() {
+        p.push_str(&format!(
+            "(deny file-read* file-write* (subpath (param \"D{i}\")))\n"
+        ));
+    }
+    p
+}
+
+/// The `sandbox-exec` argv (after the executable) for `program args` under `spec`.
+pub fn agent_seatbelt_command(
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec!["-p".into(), agent_seatbelt_profile(spec).into()];
+    let mut param = |k: String, v: &Path| {
+        let mut s = OsString::from(format!("{k}="));
+        s.push(v.as_os_str());
+        a.push("-D".into());
+        a.push(s);
+    };
+    for (i, y) in MACOS_SYSTEM_READ.iter().enumerate() {
+        param(format!("Y{i}"), Path::new(y));
+    }
+    for (i, r) in spec.read_roots.iter().enumerate() {
+        param(format!("R{i}"), r);
+    }
+    if let Some(g) = &spec.git {
+        param("C".to_string(), &g.common_dir);
+        param("A".to_string(), &g.admin_dir);
+    }
+    param("W".to_string(), &spec.worktree);
+    param("S".to_string(), &spec.scratch_home);
+    for (i, t) in spec.state_dirs.iter().enumerate() {
+        param(format!("T{i}"), t);
+    }
+    for (i, d) in spec.deny_roots.iter().enumerate() {
+        param(format!("D{i}"), d);
+    }
+    a.push(program.as_os_str().to_owned());
+    a.extend(args.iter().map(OsString::from));
+    a
+}
+
+// ------------------------------------------------------------------------------------------
+// bubblewrap
+// ------------------------------------------------------------------------------------------
+
+/// The `bwrap` argv (after the executable) for `program args` under `spec`.
+pub fn agent_bwrap_command(
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    let mut push = |xs: &[&std::ffi::OsStr]| a.extend(xs.iter().map(|x| x.to_os_string()));
+    push(&[
+        "--unshare-all".as_ref(),
+        "--die-with-parent".as_ref(),
+        "--new-session".as_ref(),
+        "--dev".as_ref(),
+        "/dev".as_ref(),
+        "--proc".as_ref(),
+        "/proc".as_ref(),
+        "--tmpfs".as_ref(),
+        "/tmp".as_ref(),
+    ]);
+    let mut bound: Vec<&Path> = Vec::new();
+    for y in LINUX_SYSTEM_READ {
+        push(&["--ro-bind-try".as_ref(), y.as_ref(), y.as_ref()]);
+        bound.push(Path::new(y));
+    }
+    for r in &spec.read_roots {
+        push(&["--ro-bind".as_ref(), r.as_os_str(), r.as_os_str()]);
+        bound.push(r);
+    }
+    if let Some(g) = &spec.git {
+        push(&[
+            "--ro-bind".as_ref(),
+            g.common_dir.as_os_str(),
+            g.common_dir.as_os_str(),
+        ]);
+        bound.push(&g.common_dir);
+    }
+    let writes = spec.write_roots();
+    for w in &writes {
+        push(&["--bind".as_ref(), w.as_os_str(), w.as_os_str()]);
+    }
+    // Protections go after the writable binds, so they sit on top of them.
+    let ptr = spec.worktree.join(".git");
+    if std::fs::symlink_metadata(&ptr).is_ok() {
+        push(&["--ro-bind".as_ref(), ptr.as_os_str(), ptr.as_os_str()]);
+    }
+    if let Some(g) = &spec.git {
+        for name in ADMIN_PROTECTED {
+            let f = g.admin_dir.join(name);
+            if std::fs::symlink_metadata(&f).is_ok() {
+                push(&["--ro-bind".as_ref(), f.as_os_str(), f.as_os_str()]);
+            } else if *name == "config.worktree" {
+                // Missing: an empty read-only stand-in, so the agent cannot create one.
+                push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), f.as_os_str()]);
+            }
+        }
+    }
+    // Hooks folders of repositories in the other writable folders (the worktree's `.git` is
+    // read only as a whole above). Only a real folder is masked; a link is never followed.
+    for w in writes.iter().filter(|w| **w != spec.worktree) {
+        let hooks = w.join(".git/hooks");
+        if std::fs::symlink_metadata(&hooks).is_ok_and(|m| m.is_dir()) {
+            push(&["--ro-bind".as_ref(), hooks.as_os_str(), hooks.as_os_str()]);
+        }
+    }
+    for f in crate::sandbox::env_files(std::slice::from_ref(&spec.worktree)) {
+        push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), f.as_os_str()]);
+    }
+    for d in &spec.deny_roots {
+        let visible = bound.iter().any(|b| within(d, b)) || writes.iter().any(|w| within(d, w));
+        if !visible {
+            continue; // never bound: it does not exist inside the sandbox
+        }
+        if d.is_dir() {
+            push(&["--tmpfs".as_ref(), d.as_os_str()]);
+            push(&["--remount-ro".as_ref(), d.as_os_str()]);
+        } else {
+            push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), d.as_os_str()]);
+        }
+    }
+    push(&["--chdir".as_ref(), spec.cwd.as_os_str(), "--".as_ref()]);
+    a.push(program.as_os_str().to_owned());
+    a.extend(args.iter().map(OsString::from));
+    a
+}
+
+/// The command that starts the agent `program args` inside the sandbox. Refuses before anything
+/// starts if the spec fails [`AgentSandboxSpec::validate`] or `program` is not absolute. The
+/// caller sets the environment (cleared, plus [`AgentSandboxSpec::base_env`]), stdio and process
+/// group on the returned command; `program` must be inside a readable root.
+pub fn agent_command(
+    backend: &Backend,
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+) -> Result<Command, String> {
+    spec.validate()?;
+    if !program.is_absolute() {
+        return Err("refused: the agent program must be an absolute path".to_string());
+    }
+    let (exe, argv) = match backend {
+        Backend::Seatbelt { exe } => (exe, agent_seatbelt_command(spec, program, args)),
+        Backend::Bwrap { exe } => (exe, agent_bwrap_command(spec, program, args)),
+    };
+    let mut c = Command::new(exe);
+    c.args(argv).current_dir(&spec.cwd);
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_matches_both_cases_and_escapes_dots() {
+        assert_eq!(ci(".git"), "\\.[gG][iI][tT]");
+        assert_eq!(ci("config.worktree").matches('[').count(), 14);
+    }
 
     #[cfg(unix)]
     #[test]
