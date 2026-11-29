@@ -418,7 +418,8 @@ fn agent_launch_is_refused_while_core_runs_as_root() {
             exe: PathBuf::from("/usr/bin/sandbox-exec"),
         },
     ] {
-        let e = agent_command(&b, &fx.spec(), Path::new("/bin/sh"), &[]).expect_err("refused as root");
+        let e =
+            agent_command(&b, &fx.spec(), Path::new("/bin/sh"), &[]).expect_err("refused as root");
         assert!(e.contains("while Core runs as root"), "{e}");
     }
 }
