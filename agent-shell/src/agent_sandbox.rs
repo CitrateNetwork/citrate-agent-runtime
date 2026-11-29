@@ -5,7 +5,7 @@
 //!
 //! - **Writes** only in the session worktree, its scratch HOME, the harness's own state folders,
 //!   and (for a git worktree) the worktree's admin folder in the shared repository
-//!   (`<repo>/.git/worktrees/<id>`, where git keeps this session's index and HEAD).
+//!   (`<repo>/.git/worktrees/<id>`; its pointer files, `HEAD` and the index stay read only).
 //! - **Reads** of those, the system and toolchain folders a program needs to start
 //!   ([`crate::sandbox::MACOS_SYSTEM_READ`] less `/dev`, [`crate::sandbox::LINUX_SYSTEM_READ`];
 //!   on macOS only the device nodes in [`MACOS_DEVICE_READ`]), the extra read
@@ -24,28 +24,34 @@
 //!   replaced, moved or linked over: a pointer aimed at an agent-made git folder would make Core's
 //!   own git (outside the sandbox) read agent-written config. On macOS no `.git` anywhere in the
 //!   worktree can be written (case-insensitively), so the agent cannot `git init` there either.
-//! - The admin folder's `commondir`, `gitdir`, `config.worktree` and `locked` cannot be written.
+//! - The admin folder's `commondir`, `gitdir`, `config.worktree`, `locked`, `HEAD` and index
+//!   cannot be written.
 //! - The shared git folder is read only: its config, hooks, refs and objects included. A git
 //!   commit inside the sandbox therefore fails; the session's changes stay in the worktree for
 //!   Core to review and keep at close (L1-WP04).
-//! - No hook file other than git's own `*.sample` files, and no removing, moving or linking over
-//!   a hooks folder, anywhere in the writable folders.
+//! - macOS: no hook file other than git's own `*.sample` files, and no removing, moving or
+//!   linking over a hooks folder, anywhere in the writable folders. Linux: hooks folders that
+//!   exist at launch in the scratch HOME and state folders are read only; a repository the agent
+//!   creates later inside its own folders can hold hooks (Core runs git only in the worktree and
+//!   the shared repository, with hooks off on its command line).
 //! - `.env*` files are neither readable nor writable, except `.env.example` and `.env.sample`
-//!   (macOS: at any depth and in any letter case; Linux: the ones at the top of the worktree when
-//!   the session starts are masked).
+//!   (macOS: at any depth and in any letter case; Linux: only the ones at the top of the worktree
+//!   when the session starts; nested ones are not masked).
 //!
 //! Backends: macOS Seatbelt (`sandbox-exec`, a `(deny default)` profile with every path passed
 //! as a `-D` parameter, never spliced into the profile text) and Linux bubblewrap (fresh
-//! namespaces with networking unshared, every capability dropped, a new session so the agent
-//! cannot push input into a terminal, `--die-with-parent`, and only the session folders bound
-//! writable). Windows has no
+//! namespaces with networking unshared, a user namespace in which the agent is the unprivileged
+//! [`AGENT_ID`] (the launch is refused where that cannot be set up), every capability dropped, a
+//! read-only `/proc`, only the named `/etc` files ([`crate::sandbox::LINUX_ETC_READ`]), a new
+//! session so the agent cannot push input into a terminal, `--die-with-parent`, and only the
+//! session folders bound writable). Windows has no
 //! backend until L2-WP11b (AppContainer, ADR-2026-11-28): [`agent_command`] is never reached
 //! there because [`crate::sandbox::detect`] reports the backend unavailable.
 //!
 //! Every check in [`AgentSandboxSpec::validate`] runs before anything starts; a spec that fails
 //! one is refused (fail closed).
 
-use crate::sandbox::{Backend, SandboxSummary, LINUX_SYSTEM_READ, MACOS_SYSTEM_READ};
+use crate::sandbox::{Backend, SandboxSummary, LINUX_ETC_READ, LINUX_SYSTEM_READ, MACOS_SYSTEM_READ};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -80,8 +86,20 @@ pub struct AgentSandboxSpec {
     pub cwd: PathBuf,
 }
 
-/// Admin-folder files that point git somewhere else; never writable from the sandbox.
-const ADMIN_PROTECTED: &[&str] = &["commondir", "gitdir", "config.worktree", "locked"];
+/// Admin-folder files that point git somewhere else, name the session's branch (`HEAD`) or hold
+/// its index; never writable from the sandbox. (Core keeps the session's branch from its own record
+/// at close, never from `HEAD`.)
+const ADMIN_PROTECTED: &[&str] = &[
+    "commondir",
+    "gitdir",
+    "config.worktree",
+    "locked",
+    "HEAD",
+    "index",
+];
+
+/// The unprivileged user and group the agent is inside the Linux sandbox (`nobody`).
+pub const AGENT_ID: &str = "65534";
 
 fn is_canonical_existing(p: &Path) -> bool {
     p.is_absolute() && std::fs::canonicalize(p).map(|c| c == p).unwrap_or(false)
@@ -417,8 +435,13 @@ pub fn agent_bwrap_command(
     let mut push = |xs: &[&std::ffi::OsStr]| a.extend(xs.iter().map(|x| x.to_os_string()));
     push(&[
         "--unshare-all".as_ref(),
-        // No capability inside, even when Core itself runs as root (bwrap keeps them for uid 0,
-        // which would let the agent remount a read-only bind as writable).
+        // Always a user namespace, with the agent as an unprivileged user inside, whoever starts
+        // it; and no capability inside.
+        "--unshare-user".as_ref(),
+        "--uid".as_ref(),
+        AGENT_ID.as_ref(),
+        "--gid".as_ref(),
+        AGENT_ID.as_ref(),
         "--cap-drop".as_ref(),
         "ALL".as_ref(),
         "--die-with-parent".as_ref(),
@@ -427,11 +450,13 @@ pub fn agent_bwrap_command(
         "/dev".as_ref(),
         "--proc".as_ref(),
         "/proc".as_ref(),
+        "--remount-ro".as_ref(),
+        "/proc".as_ref(),
         "--tmpfs".as_ref(),
         "/tmp".as_ref(),
     ]);
     let mut bound: Vec<&Path> = Vec::new();
-    for y in LINUX_SYSTEM_READ {
+    for y in LINUX_SYSTEM_READ.iter().chain(LINUX_ETC_READ) {
         push(&["--ro-bind-try".as_ref(), y.as_ref(), y.as_ref()]);
         bound.push(Path::new(y));
     }
@@ -496,8 +521,65 @@ pub fn agent_bwrap_command(
     a
 }
 
+/// Whether the agent sandbox works on this machine as [`agent_command`] starts it: on Linux a
+/// probe in the same namespaces must report the agent's user as [`AGENT_ID`] (never 0), so a
+/// machine where bubblewrap cannot create a user namespace for it reports the backend unavailable,
+/// with the reason, instead of running the agent with more authority. Probed once per process.
+pub fn agent_backend_check(backend: &Backend) -> Result<(), String> {
+    static LINUX: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    match backend {
+        Backend::Seatbelt { .. } => Ok(()),
+        Backend::Bwrap { exe } => LINUX.get_or_init(|| probe_user(exe)).clone(),
+    }
+}
+
+fn probe_user(exe: &Path) -> Result<(), String> {
+    let script = "while read k v rest; do [ \"$k\" = Uid: ] && echo \"$v\"; done < /proc/self/status";
+    let mut a: Vec<OsString> = Vec::new();
+    for x in [
+        "--unshare-all",
+        "--unshare-user",
+        "--uid",
+        AGENT_ID,
+        "--gid",
+        AGENT_ID,
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--remount-ro",
+        "/proc",
+    ] {
+        a.push(x.into());
+    }
+    for y in LINUX_SYSTEM_READ {
+        a.extend(["--ro-bind-try".into(), (*y).into(), (*y).into()]);
+    }
+    a.extend(["--".into(), "/bin/sh".into(), "-c".into(), script.into()]);
+    let out = Command::new(exe)
+        .args(a)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("the agent sandbox probe could not start: {e}"))?;
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && uid == AGENT_ID {
+        Ok(())
+    } else {
+        Err(format!(
+            "bubblewrap cannot run the agent as an unprivileged user here (user namespaces may be restricted): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
 /// The command that starts the agent `program args` inside the sandbox. Refuses before anything
-/// starts if the spec fails [`AgentSandboxSpec::validate`] or `program` is not absolute. The
+/// starts if the spec fails [`AgentSandboxSpec::validate`], `program` is not absolute, or the
+/// backend cannot run the agent as an unprivileged user ([`agent_backend_check`]). The
 /// caller sets the environment (cleared, plus [`AgentSandboxSpec::base_env`]), stdio and process
 /// group on the returned command; `program` must be inside a readable root.
 pub fn agent_command(
@@ -510,6 +592,7 @@ pub fn agent_command(
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
     }
+    agent_backend_check(backend).map_err(|e| format!("refused: {e}"))?;
     let (exe, argv) = match backend {
         Backend::Seatbelt { exe } => (exe, agent_seatbelt_command(spec, program, args)),
         Backend::Bwrap { exe } => (exe, agent_bwrap_command(spec, program, args)),
