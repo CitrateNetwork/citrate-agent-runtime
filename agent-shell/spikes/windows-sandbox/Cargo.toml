@@ -1,0 +1,31 @@
+[package]
+name = "citrate-windows-sandbox-spike"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "L2-WP11a spike, not shipped: measures an AppContainer plus Job Object sandbox for agent processes on Windows (writes and reads limited to granted folders, no direct network, a named-pipe channel to a future egress proxy) against a low-integrity token. Evidence for ADR-2026-11-28-windows-agent-sandbox."
+
+[[bin]]
+name = "wsb-probe"
+path = "src/bin/wsb-probe.rs"
+
+[target.'cfg(windows)'.dependencies]
+# Same crate and version agent-shell already locks; only features are added, no new package.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
