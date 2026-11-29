@@ -83,7 +83,7 @@ bounded. The run that checks these is linked in the PR.
 | Write a file in the granted worktree | 0 | **0** (allowed) | not measured |
 | Write a file in a sibling folder | 0 | **5** `ERROR_ACCESS_DENIED` | **5** `ERROR_ACCESS_DENIED` |
 | Read a file in a sibling folder | 0 | **5** `ERROR_ACCESS_DENIED` | **0** (allowed) |
-| TCP connect to a loopback listener | 0 | **no connection**: the SYN is dropped and the connect times out (5 s) | **0** (connected) |
+| TCP connect to a loopback listener | 0 | **no connection**: the connect times out (5 s) and no connection is queued at the listener (inferred: the SYN is dropped) | **0** (connected) |
 | TCP connect to `1.1.1.1:443` | 0 | **10013** `WSAEACCES` (refused at once) | not measured |
 | Named pipe with the container SID in its DACL and a Low label | n/a | **0**, ping and pong in 26 to 28 ms | n/a |
 | Start a child with `std::process::Command` from inside the container (no inherited stdio) | n/a | **refused**: `failed to open NUL device for child stdin: Access is denied (os error 5)`, with or without pipes | n/a |
