@@ -212,6 +212,9 @@ fn kind_rule(kind: &str) -> Option<&'static [&'static str]> {
             "denied",
         ],
         "hic.level_changed" | "hic.quarantine" => &["approved"],
+        // L2-WP05: the member grants or revokes an HIC-2 envelope; each use inside one is HIC-2.
+        "hic.envelope_granted" | "hic.envelope_revoked" => &["approved"],
+        "hic.envelope_used" => &["auto_within_budget"],
         _ => return None,
     })
 }

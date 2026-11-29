@@ -521,8 +521,42 @@ async fn core_hic_engine_records_are_written_with_their_tier_and_actor() {
     assert_eq!(outcome_of(&fx, recs[6].0), Some(Outcome::Completed));
     fx.anchor_covers_all();
 
+    // L2-WP05 envelope records: the member's grant and revoke, and each use inside one (HIC-2).
+    let batch = serde_json::json!({ "records": [
+        core_record(20, "hic.envelope_granted", "approved", Some("completed")),
+        core_record(21, "hic.envelope_used", "auto_within_budget", None),
+        core_record(22, "hic.envelope_revoked", "approved", Some("completed")),
+    ]});
+    let (s, v) = call(&st, "POST", "/records/core", batch).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let env: Vec<_> = decisions(&fx)
+        .into_iter()
+        .filter(|(_, d)| d.kind.starts_with("hic.envelope_"))
+        .map(|(_, d)| (d.kind, d.tier, d.decision))
+        .collect();
+    assert_eq!(
+        env,
+        vec![
+            (
+                "hic.envelope_granted".to_string(),
+                HicTier::Hic1,
+                Decision::Approved
+            ),
+            (
+                "hic.envelope_used".to_string(),
+                HicTier::Hic2,
+                Decision::AutoWithinBudget
+            ),
+            (
+                "hic.envelope_revoked".to_string(),
+                HicTier::Hic1,
+                Decision::Approved
+            ),
+        ]
+    );
+
     // A level change and a quarantine are never automatic and never denied; the automatic HIC-0
-    // and HIC-3 decisions belong to the engine's kind only.
+    // and HIC-3 decisions belong to the engine's kind only; an envelope use is only HIC-2.
     for bad in [
         core_record(8, "hic.level_changed", "auto_in_sandbox", None),
         core_record(9, "hic.level_changed", "denied", None),
@@ -532,6 +566,10 @@ async fn core_hic_engine_records_are_written_with_their_tier_and_actor() {
         core_record(13, "faucet.topup", "auto_read_only", None),
         core_record(14, "agent.tool_approval", "auto_in_sandbox", None),
         core_record(15, "hic.decision", "maybe", None),
+        core_record(16, "hic.envelope_used", "auto_in_sandbox", None),
+        core_record(17, "hic.envelope_used", "approved", None),
+        core_record(18, "hic.envelope_granted", "auto_within_budget", None),
+        core_record(19, "hic.envelope_revoked", "denied", None),
     ] {
         let (s, v) = call(
             &st,
