@@ -600,32 +600,79 @@ fn only_the_named_device_nodes_are_usable() {
     }
 }
 
-/// Even when the test runs as root (bwrap keeps capabilities for uid 0 unless told otherwise),
-/// the agent holds no capability and cannot remount a read-only bind as writable.
+/// Even when the test runs as root, the agent holds no capability, is not uid 0 inside, cannot
+/// remount a read-only bind as writable (directly or from a nested user namespace, with the write
+/// in the same shell), and cannot write a host sysctl.
 #[cfg(target_os = "linux")]
 #[test]
-fn no_capability_and_no_remount_inside_bwrap() {
+fn no_capability_no_root_and_no_remount_inside_bwrap() {
     let Some(b) = live_backend() else { return };
     let fx = Fx::new();
     let s = fx.spec();
-    let (ok, out, err) = run_in(&b, &s, "grep CapEff /proc/self/status");
+    let (ok, out, err) = run_in(
+        &b,
+        &s,
+        "while read k v rest; do case $k in Uid:|CapEff:) echo $k $v;; esac; done < /proc/self/status",
+    );
     assert!(ok, "{err}");
-    assert_eq!(
-        out.split_whitespace().last(),
-        Some("0000000000000000"),
-        "{out}"
-    );
+    assert!(out.contains("Uid: 65534"), "{out}");
+    assert!(out.contains("CapEff: 0000000000000000"), "{out}");
     let c = fx.p("ws/.git");
-    let script = format!(
-        "mount -o remount,bind,rw {0} {0}; unshare -Urm sh -c 'mount -o remount,bind,rw {0} {0}'; echo x >> {1}",
-        sq(&c),
-        sq(&c.join("config"))
-    );
-    let _ = run_in(&b, &s, &script);
+    let cfg = sq(&c.join("config"));
+    for script in [
+        format!("mount -o remount,bind,rw {0} {0} && echo x >> {cfg}", sq(&c)),
+        format!(
+            "unshare -Urm sh -c 'mount -o remount,bind,rw {0} {0} && echo x >> {cfg}'",
+            sq(&c)
+        ),
+    ] {
+        let (ok, _, _) = run_in(&b, &s, &script);
+        assert!(!ok, "{script} must fail");
+    }
     assert_eq!(
         std::fs::read_to_string(c.join("config")).expect("config"),
         "[core]\n\tbare = false\n"
     );
+}
+
+/// Host-global sysctls stay out of reach: /proc is read only inside. The probe writes back the
+/// value it read, so even a failing run would leave the host unchanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn host_sysctls_are_not_writable() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let before = std::fs::read_to_string("/proc/sys/kernel/core_pattern").expect("core_pattern");
+    let (ok, _, _) = run_in(
+        &b,
+        &fx.spec(),
+        "v=$(cat /proc/sys/kernel/core_pattern) && printf '%s\\n' \"$v\" > /proc/sys/kernel/core_pattern",
+    );
+    assert!(!ok, "a sysctl write must fail inside the sandbox");
+    assert_eq!(
+        std::fs::read_to_string("/proc/sys/kernel/core_pattern").expect("core_pattern"),
+        before
+    );
+}
+
+#[test]
+fn system_secrets_are_not_readable() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    for f in [
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/master.passwd",
+        "/etc/ssh/ssh_host_ed25519_key",
+        "/etc/ssh/ssh_host_rsa_key",
+    ] {
+        let (ok, out, _) = run_in(&b, &fx.spec(), &format!("cat {f}"));
+        assert!(!ok && out.is_empty(), "{f} must be unreadable inside the sandbox");
+    }
+    let (ok, out, err) = run_in(&b, &fx.spec(), "id -u");
+    assert!(ok, "{err}");
+    assert_ne!(out.trim(), "0", "the agent is never uid 0 inside");
 }
 
 #[test]
