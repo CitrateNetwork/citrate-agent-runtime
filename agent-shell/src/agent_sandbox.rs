@@ -642,7 +642,9 @@ mod tests {
 
     #[test]
     fn only_one_unprivileged_mapping_passes() {
-        assert!(uid_map_is_unprivileged("     65534       1000          1\n"));
+        assert!(uid_map_is_unprivileged(
+            "     65534       1000          1\n"
+        ));
         for bad in [
             "     65534          0          1\n",
             "         0       1000          1\n",
