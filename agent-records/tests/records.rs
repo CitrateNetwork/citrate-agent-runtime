@@ -184,6 +184,75 @@ fn hic1_auto_within_budget_is_refused() {
     assert_eq!(verify_dir(d.path()).unwrap().count, 0);
 }
 
+/// core #1006 (L2 HIC engine): each automatic decision belongs to exactly one tier. A read is
+/// allowed at HIC-0, a budget at HIC-2, the sandbox at HIC-3; none of them is ever HIC-1, and the
+/// HIC-0 and HIC-3 tiers carry nothing but their own automatic decision.
+#[test]
+fn each_automatic_decision_is_valid_only_at_its_own_tier() {
+    let d = tempfile::tempdir().unwrap();
+    let log = open(d.path());
+    let ok = [
+        (HicTier::Hic0, Decision::AutoReadOnly),
+        (HicTier::Hic2, Decision::AutoWithinBudget),
+        (HicTier::Hic3, Decision::AutoInSandbox),
+    ];
+    for (tier, decision) in ok {
+        log.record_decision(Actor::daemon("citrate-core"), ev(tier, decision, "x"))
+            .unwrap_or_else(|e| panic!("{tier:?} {decision:?}: {e:?}"));
+    }
+    let tiers = [HicTier::Hic0, HicTier::Hic1, HicTier::Hic2, HicTier::Hic3];
+    let decisions = [
+        Decision::Approved,
+        Decision::Denied,
+        Decision::AutoReadOnly,
+        Decision::AutoWithinBudget,
+        Decision::AutoInSandbox,
+    ];
+    for tier in tiers {
+        for decision in decisions {
+            let valid = ok.contains(&(tier, decision))
+                || matches!(tier, HicTier::Hic1 | HicTier::Hic2)
+                    && matches!(decision, Decision::Approved | Decision::Denied);
+            let r = log.record_decision(Actor::daemon("citrate-core"), ev(tier, decision, "y"));
+            assert_eq!(r.is_ok(), valid, "{tier:?} {decision:?}: {r:?}");
+        }
+    }
+    assert_eq!(verify_dir(d.path()).unwrap().count, 3 + 7);
+}
+
+#[test]
+fn new_tiers_and_decisions_have_stable_json_names() {
+    let d = tempfile::tempdir().unwrap();
+    let log = open(d.path());
+    log.record_decision(
+        Actor::daemon("citrate-core"),
+        ev(HicTier::Hic3, Decision::AutoInSandbox, "s"),
+    )
+    .unwrap();
+    log.record_decision(
+        Actor::daemon("citrate-core"),
+        ev(HicTier::Hic0, Decision::AutoReadOnly, "r"),
+    )
+    .unwrap();
+    let ls = lines(&segments(d.path())[0]);
+    let v: Vec<serde_json::Value> = ls
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(v[0]["record"]["entry"]["decision"]["tier"], "hic-3");
+    assert_eq!(
+        v[0]["record"]["entry"]["decision"]["decision"],
+        "auto_in_sandbox"
+    );
+    assert_eq!(v[1]["record"]["entry"]["decision"]["tier"], "hic-0");
+    assert_eq!(
+        v[1]["record"]["entry"]["decision"]["decision"],
+        "auto_read_only"
+    );
+    // Both allow something, so an outcome is owed for each.
+    assert_eq!(log.open_decisions().unwrap().len(), 2);
+}
+
 #[test]
 fn outcome_must_close_an_open_allowing_decision() {
     let d = tempfile::tempdir().unwrap();
