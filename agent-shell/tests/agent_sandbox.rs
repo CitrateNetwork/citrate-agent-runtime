@@ -239,6 +239,10 @@ fn bwrap_isolates_network_and_binds_only_session_folders_writable() {
     for flag in ["--unshare-all", "--die-with-parent", "--new-session"] {
         assert!(a.iter().any(|x| x == flag), "{flag} missing: {a:?}");
     }
+    assert!(
+        a.windows(2).any(|w| w[0] == "--cap-drop" && w[1] == "ALL"),
+        "{a:?}"
+    );
     assert!(!a.iter().any(|x| x == "--share-net"), "{a:?}");
     let writable: Vec<String> = a
         .windows(3)
