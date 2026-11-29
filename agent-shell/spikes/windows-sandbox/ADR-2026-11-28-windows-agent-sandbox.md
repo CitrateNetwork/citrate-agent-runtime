@@ -29,7 +29,12 @@ is not edited (Rule 3); corrections go in a dated follow-up that links here.
 What the sandbox must give an agent process (L2-WP09 design, the same on all three systems):
 writes only in the session worktree, a scratch HOME and the harness's state folder; no reads of
 the member's other files, keychain, wallet vault, node data or Citrate app data; no network
-except the egress proxy (L2-WP10); the whole process tree contained and killable.
+except the egress proxy (L2-WP10); the whole process tree contained and killable. Inside the
+worktree, the same protections the macOS and Linux backends enforce (`agent-shell/src/sandbox.rs`):
+no hook file other than git's own `*.sample` files can be written in `.git/hooks`, the hooks
+folder cannot be removed, moved or replaced by a link (a planted hook would later run outside the
+sandbox), and `.env*` files are neither readable nor writable except `.env.example` and
+`.env.sample`.
 
 ## Options
 
@@ -67,8 +72,9 @@ The table comes from the green runs above. A review round after them tightened t
 without changing a measured value: the container gets an allowlisted environment instead of the
 parent's; the network test drains the loopback control connection, checks that no connection
 from the sandbox was queued and that the listener still answers, and counts only `WSAEACCES` as a
-public-egress denial (an ordinary connectivity failure is reported as inconclusive, never as a
-denial); the toolchain test checks the exit code and the output file of each case recorded as
+public-egress denial (a connectivity failure after the first outside control connected is
+reported as inconclusive, never as a denial; if that first control cannot connect, the test fails,
+which also never reports a denial); the toolchain test checks the exit code and the output file of each case recorded as
 working, with a fresh output per pass (Git stays a labelled diagnostic); the relay's wait is
 bounded. The run that checks these is linked in the PR.
 
@@ -115,7 +121,7 @@ Three findings the measurements forced:
 Use **option A, AppContainer plus Job Object**, as the Windows backend (L2-WP11b):
 
 1. One AppContainer profile per session, no capabilities. The container SID gets full access on
-   the session worktree, the scratch HOME and the harness state folder, and read and execute on
+   the session worktree (less the protections below), the scratch HOME and the harness state folder, and read and execute on
    the toolchain folders it needs. Nothing else is granted by Citrate. That alone does **not**
    prove the member's profile, the wallet vault, node data and Citrate app data are unreadable:
    a normal AppContainer still reads any location whose existing ACL grants `ALL APPLICATION
@@ -124,6 +130,11 @@ Use **option A, AppContainer plus Job Object**, as the Windows backend (L2-WP11b
    **requirement L2-WP11b must verify before the backend is enabled**: probe each of them
    (member profile, wallet vault, node data, Citrate app data) under a standard Windows account,
    check their ACLs for broad package grants, and evaluate LPAC (below) where one is found.
+   The worktree protections of the macOS and Linux backends are also a **requirement L2-WP11b
+   must build and test**, not measured by this spike: deny ACEs for the container SID on writes
+   in `.git\hooks` (other than `*.sample`), on deleting, renaming or replacing that folder, and on
+   reading or writing the top-level `.env*` files other than `.env.example` and `.env.sample`;
+   and the hook and `.env` cases of `agent-shell/tests/sandbox.rs` ported to the Windows e2e.
 2. The child is created suspended with the security-capabilities attribute, **verified before it
    is resumed** (fail closed: `TokenIsAppContainer`, and in the backend also that the token's
    AppContainer SID equals the session's, which the spike does not check), put in a Job Object with
