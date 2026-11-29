@@ -583,6 +583,34 @@ fn only_the_named_device_nodes_are_usable() {
     }
 }
 
+/// Even when the test runs as root (bwrap keeps capabilities for uid 0 unless told otherwise),
+/// the agent holds no capability and cannot remount a read-only bind as writable.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_capability_and_no_remount_inside_bwrap() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let s = fx.spec();
+    let (ok, out, err) = run_in(&b, &s, "grep CapEff /proc/self/status");
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.split_whitespace().last(),
+        Some("0000000000000000"),
+        "{out}"
+    );
+    let c = fx.p("ws/.git");
+    let script = format!(
+        "mount -o remount,bind,rw {0} {0}; unshare -Urm sh -c 'mount -o remount,bind,rw {0} {0}'; echo x >> {1}",
+        sq(&c),
+        sq(&c.join("config"))
+    );
+    let _ = run_in(&b, &s, &script);
+    assert_eq!(
+        std::fs::read_to_string(c.join("config")).expect("config"),
+        "[core]\n\tbare = false\n"
+    );
+}
+
 #[test]
 fn reads_of_the_shared_git_folder_work() {
     let Some(b) = live_backend() else { return };
