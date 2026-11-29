@@ -140,6 +140,15 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
+      # /usr/bin/git is an xcrun shim that loads the selected developer folder. The runner selects
+      # /Applications/Xcode_<version>.app, which the Seatbelt profile does not read (it reads
+      # /Library/Developer/CommandLineTools and /Applications/Xcode.app/Contents/Developer), so
+      # select the Command Line Tools for the sandboxed git runs.
+      - name: Select the Command Line Tools
+        run: |
+          test -d /Library/Developer/CommandLineTools
+          sudo xcode-select -s /Library/Developer/CommandLineTools
+          xcode-select -p
       - name: cargo test (agent-shell, macOS)
         env:
           CARGO_INCREMENTAL: 0
