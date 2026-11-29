@@ -245,11 +245,10 @@ fn check_pointer(worktree: &Path, admin: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn plain_absolute_refuses_root_and_dot_parts() {
         assert!(!is_plain_absolute(Path::new("/")));
