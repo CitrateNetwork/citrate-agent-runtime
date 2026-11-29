@@ -260,7 +260,13 @@ fn bwrap_isolates_network_and_binds_only_session_folders_writable() {
         "{a:?}"
     );
     // Of /etc only named files; never the folder, shadow files or SSH host keys.
-    for never in ["/etc", "/etc/shadow", "/etc/gshadow", "/etc/ssh", "/etc/sudoers"] {
+    for never in [
+        "/etc",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/ssh",
+        "/etc/sudoers",
+    ] {
         assert!(!a.iter().any(|x| x == never), "{never} is bound: {a:?}");
     }
     assert!(a.iter().any(|x| x == "/etc/passwd"), "{a:?}");

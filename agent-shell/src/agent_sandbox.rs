@@ -51,7 +51,9 @@
 //! Every check in [`AgentSandboxSpec::validate`] runs before anything starts; a spec that fails
 //! one is refused (fail closed).
 
-use crate::sandbox::{Backend, SandboxSummary, LINUX_ETC_READ, LINUX_SYSTEM_READ, MACOS_SYSTEM_READ};
+use crate::sandbox::{
+    Backend, SandboxSummary, LINUX_ETC_READ, LINUX_SYSTEM_READ, MACOS_SYSTEM_READ,
+};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -534,7 +536,8 @@ pub fn agent_backend_check(backend: &Backend) -> Result<(), String> {
 }
 
 fn probe_user(exe: &Path) -> Result<(), String> {
-    let script = "while read k v rest; do [ \"$k\" = Uid: ] && echo \"$v\"; done < /proc/self/status";
+    let script =
+        "while read k v rest; do case $k in Uid:) echo $v;; esac; done < /proc/self/status";
     let mut a: Vec<OsString> = Vec::new();
     for x in [
         "--unshare-all",
