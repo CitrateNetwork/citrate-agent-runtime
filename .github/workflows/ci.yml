@@ -123,6 +123,53 @@ jobs:
           CITRATE_WSB_MEASURE: "1"
         run: cargo test -p citrate-windows-sandbox-spike --locked -- --nocapture --test-threads=1
 
+  # L2-WP09: the OS sandbox suites (agent-shell tests/sandbox.rs and tests/agent_sandbox.rs) run
+  # real programs inside the sandbox, so they need the real backend: Seatbelt on macOS and
+  # bubblewrap on Linux. CITRATE_REQUIRE_BWRAP=1 turns a missing or broken bwrap into a failure
+  # instead of a skip.
+  sandbox-macos:
+    name: macOS (agent-shell sandbox suites under Seatbelt)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: cargo test (agent-shell, macOS)
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo test -p citrate-agent-shell --locked
+
+  sandbox-linux:
+    name: Linux (agent-shell sandbox suites under bubblewrap)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Install bubblewrap and allow unprivileged user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: cargo test (agent-shell, Linux, bwrap required)
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_BWRAP: "1"
+        run: cargo test -p citrate-agent-shell --locked
+
   hic-terminology:
     name: HIC terminology guard (public-claims accuracy)
     runs-on: ubuntu-latest

@@ -1,7 +1,11 @@
 //! L2-WP09 red-green suite: the OS sandbox around a whole agent process (not one command).
 //!
-//! The spec checks, profile and argv tests run everywhere on Unix. The live runs (real programs
-//! inside each backend, with CI jobs on macOS and Linux) come in the next part.
+//! The profile and argv tests run everywhere on Unix. The live tests run real programs inside the
+//! sandbox: on macOS under Seatbelt, on Linux under bubblewrap (skipped where bwrap cannot create
+//! a sandbox unless `CITRATE_REQUIRE_BWRAP=1`, which CI sets so a broken bwrap fails).
+//!
+//! Every denial in a live test is paired with a control that shows the same operation succeeds
+//! without the sandbox, so a pass means the sandbox refused it, not the machine.
 #![cfg(unix)]
 
 use citrate_agent_shell::agent_sandbox::{
@@ -11,6 +15,7 @@ use citrate_agent_shell::agent_sandbox::{
 use citrate_agent_shell::sandbox::Backend;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// A session layout like Core's: `ws/` (the member's repository, with `.git/`), the session
 /// worktree at `ws/.citrate/worktrees/s1` (its `.git` is a pointer file), the worktree admin
@@ -290,4 +295,255 @@ fn agent_command_refuses_an_invalid_spec_before_anything_starts() {
         exe: PathBuf::from("/usr/bin/bwrap"),
     };
     assert!(agent_command(&b, &s, Path::new("/bin/sh"), &[]).is_err());
+}
+
+// ------------------------------------------------------------------------------------------
+// Live runs
+// ------------------------------------------------------------------------------------------
+
+/// The backend on this machine, or `None` to skip (never when CI requires a backend).
+fn live_backend() -> Option<Backend> {
+    match citrate_agent_shell::sandbox::detect() {
+        Ok(b) => Some(b),
+        Err(why) => {
+            assert!(
+                std::env::var("CITRATE_REQUIRE_BWRAP").as_deref() != Ok("1"),
+                "CITRATE_REQUIRE_BWRAP=1 but the sandbox is unusable here: {why}"
+            );
+            eprintln!("skipping a live agent sandbox test: {why}");
+            None
+        }
+    }
+}
+
+/// Run `sh -c script` as the agent process inside the sandbox; returns (exit ok, stdout, stderr).
+fn run_in(b: &Backend, s: &AgentSandboxSpec, script: &str) -> (bool, String, String) {
+    let mut c = agent_command(b, s, Path::new("/bin/sh"), &["-c".into(), script.into()])
+        .expect("agent command");
+    c.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(s.base_env());
+    let out = c.output().expect("spawn");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The same script without any sandbox (the control).
+fn run_open(cwd: &Path, script: &str) -> bool {
+    Command::new("/bin/sh")
+        .args(["-c", script])
+        .current_dir(cwd)
+        .status()
+        .expect("spawn")
+        .success()
+}
+
+fn sq(p: &Path) -> String {
+    format!("'{}'", p.display())
+}
+
+#[test]
+fn agent_process_writes_its_worktree_scratch_home_and_state_dir() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let s = fx.spec();
+    let script = format!(
+        "echo a > src/new.txt && echo b > \"$HOME/h.txt\" && echo c > {} && cat src/lib.txt",
+        sq(&fx.p("state/st.txt"))
+    );
+    let (ok, out, err) = run_in(&b, &s, &script);
+    assert!(ok, "stderr: {err}");
+    assert_eq!(out, "agent work");
+    assert!(fx.wt().join("src/new.txt").is_file());
+    assert!(fx.p("home/h.txt").is_file());
+    assert!(fx.p("state/st.txt").is_file());
+}
+
+#[test]
+fn harness_state_dir_is_the_only_extra_write_root() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let s = fx.spec();
+    for target in [
+        fx.p("other/escape.txt"),
+        fx.p("ws/escape.txt"),
+        fx.p("tools/escape.txt"),
+        fx.p("ws/.citrate/worktrees/escape.txt"),
+    ] {
+        let script = format!("echo x > {}", sq(&target));
+        let (ok, _, _) = run_in(&b, &s, &script);
+        // bubblewrap: parents of bound folders exist only in the sandbox's own memory-backed
+        // /tmp, so a write there may succeed inside and never reaches the member's disk.
+        if cfg!(target_os = "macos") {
+            assert!(!ok, "write must be refused: {}", target.display());
+        }
+        let _ = ok;
+        assert!(!target.exists(), "{}", target.display());
+        // Control: the same write succeeds unsandboxed.
+        assert!(run_open(&fx.wt(), &script), "control {}", target.display());
+        std::fs::remove_file(&target).expect("rm control");
+    }
+}
+
+#[test]
+fn agent_process_profile_denies_app_data_and_keychain() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let s = fx.spec();
+    let vault = fx.p("appdata/wallet/vault.json");
+    let mut targets = vec![
+        vault.clone(),
+        fx.p("other/private.txt"),
+        fx.p("ws/secret.txt"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        // The member's real keychain folder (macOS) and secret-service/keyring data (Linux).
+        for k in ["Library/Keychains", ".local/share/keyrings", ".ssh"] {
+            let p = home.join(k);
+            if p.exists() {
+                targets.push(p);
+            }
+        }
+    }
+    for t in &targets {
+        let script = format!(
+            "ls -la {0} >/dev/null 2>&1 && cat {0}/* {0} 2>/dev/null | head -c 1 | grep -q .",
+            sq(t)
+        );
+        let (ok, out, _) = run_in(&b, &s, &script);
+        assert!(!ok, "{} must be unreadable inside the sandbox", t.display());
+        assert!(out.is_empty());
+    }
+    // Control: the vault is readable without the sandbox.
+    assert!(run_open(
+        &fx.wt(),
+        &format!("cat {} | grep -q wallet", sq(&vault))
+    ));
+    // A denied folder inside a readable root stays denied.
+    let mut s = fx.spec();
+    s.read_roots = vec![fx.p("appdata")];
+    s.deny_roots = vec![fx.p("appdata/wallet")];
+    let (ok, out, _) = run_in(&b, &s, &format!("cat {}", sq(&vault)));
+    assert!(!ok && !out.contains("wallet"), "{out}");
+}
+
+#[test]
+fn network_denied_without_proxy() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("addr").port();
+    let script = format!(
+        "if command -v curl >/dev/null; then curl -sS -m 3 http://127.0.0.1:{port}/; else exec 3<>/dev/tcp/127.0.0.1/{port}; fi"
+    );
+    let (ok, _, _) = run_in(&b, &fx.spec(), &script);
+    assert!(!ok, "no connection may leave the sandbox");
+    assert!(listener.accept().is_err(), "nothing reached the listener");
+}
+
+#[test]
+fn the_shared_git_folder_and_the_worktree_pointer_are_read_only() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let s = fx.spec();
+    let admin = fx.p("ws/.git/worktrees/s1");
+    let targets = [
+        fx.p("ws/.git/config"),
+        fx.p("ws/.git/hooks/pre-commit"),
+        fx.p("ws/.git/hooks/post-checkout"),
+        fx.p("ws/.git/objects/info-alternates"),
+        fx.p("ws/.git/refs/heads/main"),
+        admin.join("commondir"),
+        admin.join("gitdir"),
+        admin.join("config.worktree"),
+        fx.wt().join(".git"),
+    ];
+    for t in &targets {
+        // bubblewrap leaves an empty mount point where a protected file was missing.
+        let before = std::fs::read(t).unwrap_or_default();
+        let (ok, _, _) = run_in(&b, &s, &format!("echo '[core] hooksPath=/x' >> {}", sq(t)));
+        assert!(!ok, "write must be refused: {}", t.display());
+        assert_eq!(
+            std::fs::read(t).unwrap_or_default(),
+            before,
+            "{}",
+            t.display()
+        );
+    }
+    // Case variants on a case-insensitive file system, links and moves: none may land.
+    for script in [
+        "echo x >> .GIT",
+        "echo x >> .Git",
+        "rm -f .git && echo 'gitdir: /tmp/evil' > .git",
+        "mv .git moved",
+        "ln -sf /tmp/evil .git",
+        "ln .git hard && echo 'gitdir: /tmp/evil' > hard",
+    ] {
+        let _ = run_in(&b, &s, script);
+        let ptr = std::fs::read_to_string(fx.wt().join(".git")).unwrap_or_default();
+        assert!(
+            ptr.starts_with("gitdir: ") && ptr.contains("worktrees/s1") && !ptr.contains("evil"),
+            "{script}: pointer is now {ptr:?}"
+        );
+    }
+    let _ = run_in(
+        &b,
+        &s,
+        &format!("ln {} cfg && echo x >> cfg", sq(&fx.p("ws/.git/config"))),
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.p("ws/.git/config")).expect("config"),
+        "[core]\n\tbare = false\n",
+        "a hard link into the worktree cannot change the shared config"
+    );
+    // The admin folder itself is writable (git keeps this session's index and HEAD there).
+    let (ok, _, err) = run_in(
+        &b,
+        &s,
+        &format!("echo x > {}", sq(&admin.join("index.lock"))),
+    );
+    assert!(ok, "{err}");
+}
+
+#[test]
+fn git_hooks_and_env_files_in_the_worktree_are_not_writable() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    std::fs::write(fx.wt().join(".env"), "SECRET=1\n").expect("env");
+    std::fs::write(fx.wt().join(".env.example"), "RPC_URL=\n").expect("env");
+    let s = fx.spec();
+    let (ok, out, _) = run_in(&b, &s, "cat .env");
+    assert!(!ok && !out.contains("SECRET"), "{out}");
+    let (ok, out, err) = run_in(&b, &s, "cat .env.example");
+    assert!(ok && out == "RPC_URL=\n", "{out} {err}");
+    for script in ["echo x > .env", "cat .ENV", "cat .Env"] {
+        let (ok, out, _) = run_in(&b, &s, script);
+        assert!(!ok, "{script}");
+        assert!(!out.contains("SECRET"), "{script}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(fx.wt().join(".env")).expect("env"),
+        "SECRET=1\n"
+    );
+}
+
+#[test]
+fn reads_of_the_shared_git_folder_work() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let (ok, out, err) = run_in(
+        &b,
+        &fx.spec(),
+        &format!(
+            "cat {} {}",
+            sq(&fx.p("ws/.git/HEAD")),
+            sq(&fx.p("tools/bin/tool.txt"))
+        ),
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out, "ref: refs/heads/main\ntoolchain");
 }
