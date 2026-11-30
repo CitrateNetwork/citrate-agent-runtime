@@ -27,6 +27,11 @@ citrate-agent-workers = { path = "../agent-workers" }
 citrate-agent-metering = { path = "../agent-metering" }
 citrate-agent-trajectory = { path = "../agent-trajectory" }
 citrate-agent-anchor = { path = "../agent-anchor" }
+# L1-WP07b: `citrate-agent-sidecar --acp` serves Hermes as an ACP agent (agent-acp, the same
+# =5.6.1 SDK pin as Citrate Core's host) over stdio; tokio-util adapts tokio stdio to its streams.
+citrate-agent-acp = { path = "../agent-acp" }
+agent-client-protocol = "=5.6.1"
+tokio-util = { version = "0.7", features = ["compat"] }
 hex = "0.4"
 # core#681: the final-answer deploy-claim check (ASCII patterns, a port of deployClaims.ts).
 regex = "1"

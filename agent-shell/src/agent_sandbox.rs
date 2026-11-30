@@ -15,7 +15,10 @@
 //!   data. Reads are default-deny, so those are out of reach unless they sit inside an allowed
 //!   root; the caller lists them as deny roots anyway and they are denied (or masked) on top of
 //!   every allow, so a deny root inside a read root stays unreadable.
-//! - **No network** of any kind (the allowlisted egress proxy is L2-WP10).
+//! - **No network**, except TCP to the session's egress relay on 127.0.0.1 when the spec names
+//!   its port ([`AgentSandboxSpec::egress_port`], `agent-egress`, L2-WP10). macOS: one Seatbelt
+//!   rule, outbound TCP to `localhost:<port>`. Linux: refused until the relay's channel into the
+//!   bubblewrap namespace exists (L2-WP10 part b2); without a port, no network at all.
 //!
 //! Protections inside the writable folders, on top of the allows (the same ones the per-command
 //! runner enforces, `crate::sandbox`, and the Windows ADR names for L2-WP11b):
@@ -89,6 +92,9 @@ pub struct AgentSandboxSpec {
     pub deny_roots: Vec<PathBuf>,
     /// Where the agent starts: inside `worktree`.
     pub cwd: PathBuf,
+    /// The session's egress relay port on 127.0.0.1 (`agent-egress`), the agent's only network
+    /// route. `None`: no network.
+    pub egress_port: Option<u16>,
 }
 
 /// Admin-folder files that point git somewhere else, name the session's branch (`HEAD`) or hold
@@ -188,6 +194,9 @@ impl AgentSandboxSpec {
                 ));
             }
         }
+        if self.egress_port == Some(0) {
+            return Err("refused: the egress relay port must not be 0".to_string());
+        }
         if !within(&self.cwd, &self.worktree) {
             return Err("refused: the agent must start inside its worktree".to_string());
         }
@@ -255,7 +264,16 @@ impl AgentSandboxSpec {
         if let Some(g) = &self.git {
             r.push(g.common_dir.clone());
         }
-        SandboxSummary::enforced(backend, &w, &r)
+        let mut sum = SandboxSummary::enforced(backend, &w, &r);
+        if self.egress_port.is_some() {
+            sum.network = "relay".to_string();
+            sum.summary = sum.summary.replacen(
+                "no network;",
+                "network only through the session's egress relay (listed hosts);",
+                1,
+            );
+        }
+        sum
     }
 }
 
@@ -383,6 +401,12 @@ pub fn agent_seatbelt_profile(spec: &AgentSandboxSpec) -> String {
         "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\"))\n",
     );
     p.push_str("(allow file-ioctl (literal \"/dev/dtracehelper\"))\n");
+    // L2-WP10: TCP to the relay's loopback port only (a number, never caller text).
+    if let Some(port) = spec.egress_port {
+        p.push_str(&format!(
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+        ));
+    }
     // Protections: Seatbelt applies the last matching rule, so these follow every allow.
     let git = ci(".git");
     p.push_str(&format!(
@@ -699,6 +723,11 @@ pub fn agent_command(
     spec.validate()?;
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
+    }
+    if spec.egress_port.is_some() && matches!(backend, Backend::Bwrap { .. }) {
+        return Err(
+            "refused: the egress relay has no channel into the Linux sandbox yet".to_string(),
+        );
     }
     agent_backend_check(backend).map_err(|e| format!("refused: {e}"))?;
     let (exe, argv) = match backend {
