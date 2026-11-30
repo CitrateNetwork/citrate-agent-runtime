@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use citrate_agent_egress::{
-    Allowlist, ConnectRecord, Connector, Decision, EgressConfig, EgressProxy, RecordSink,
-    Resolver, COMPILED_ALLOWLIST,
+    Allowlist, ConnectRecord, Connector, Decision, EgressConfig, EgressProxy, RecordSink, Resolver,
+    COMPILED_ALLOWLIST,
 };
 
 const NPM: &str = "registry.npmjs.org";
@@ -225,11 +225,7 @@ fn rebinding_to_private_ip_refused() {
         &[PUBLIC, "169.254.169.254"][..],
     ] {
         let r = rig_with(FakeResolver::with(&[(NPM, answer)]), None, 600);
-        assert_eq!(
-            connect(&r.proxy, &format!("{NPM}:443")),
-            403,
-            "{answer:?}"
-        );
+        assert_eq!(connect(&r.proxy, &format!("{NPM}:443")), 403, "{answer:?}");
         assert!(
             r.connector.asked.lock().expect("lock").is_empty(),
             "nothing is dialled for {answer:?}"
@@ -256,10 +252,12 @@ fn no_tls_interception() {
     assert_eq!(code, 200);
     // A TLS ClientHello prefix goes through byte for byte and comes back byte for byte: the relay
     // reads nothing into it and adds nothing to it.
-    let hello: Vec<u8> = [0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03]
-        .into_iter()
-        .chain((0u8..=255).cycle().take(4000))
-        .collect();
+    let hello: Vec<u8> = [
+        0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03,
+    ]
+    .into_iter()
+    .chain((0u8..=255).cycle().take(4000))
+    .collect();
     s.write_all(&hello).expect("send");
     let mut back = vec![0u8; hello.len()];
     s.read_exact(&mut back).expect("echo");
@@ -267,7 +265,14 @@ fn no_tls_interception() {
     assert_eq!(*r.echo_seen.lock().expect("lock"), hello);
     // The sandbox is given no certificate authority to trust.
     for (k, _) in r.proxy.sandbox_env() {
-        for ca in ["SSL_CERT", "CA_CERT", "CA_BUNDLE", "EXTRA_CA", "CAFILE", "CAINFO"] {
+        for ca in [
+            "SSL_CERT",
+            "CA_CERT",
+            "CA_BUNDLE",
+            "EXTRA_CA",
+            "CAFILE",
+            "CAINFO",
+        ] {
             assert!(!k.to_ascii_uppercase().contains(ca), "{k}");
         }
     }
@@ -279,8 +284,15 @@ fn token_bound_to_session() {
     let b = rig();
     let target = format!("{NPM}:443");
     assert_eq!(connect_via(&a.proxy, &target, None).0, 407);
-    assert_eq!(connect_via(&a.proxy, &target, Some(&creds_of(&b.proxy))).0, 407);
-    let user = creds_of(&a.proxy).split_once(':').expect("user:pass").0.to_string();
+    assert_eq!(
+        connect_via(&a.proxy, &target, Some(&creds_of(&b.proxy))).0,
+        407
+    );
+    let user = creds_of(&a.proxy)
+        .split_once(':')
+        .expect("user:pass")
+        .0
+        .to_string();
     assert_eq!(
         connect_via(&a.proxy, &target, Some(&format!("{user}:wrong"))).0,
         407
@@ -289,7 +301,9 @@ fn token_bound_to_session() {
     assert_ne!(creds_of(&a.proxy), creds_of(&b.proxy));
     let recs = a.records.wait_for(4);
     assert_eq!(
-        recs.iter().filter(|r| r.decision == Decision::BadToken).count(),
+        recs.iter()
+            .filter(|r| r.decision == Decision::BadToken)
+            .count(),
         3
     );
     assert!(recs.iter().all(|r| r.session == "sess-a"));
@@ -315,12 +329,20 @@ fn every_connection_recorded() {
     assert_eq!(connect(&r.proxy, "pypi.org:443"), 403);
     let recs = r.records.wait_for(3);
     assert_eq!(recs.len(), 3, "{recs:?}");
-    let by = |d: Decision| recs.iter().find(|x| x.decision == d).cloned().expect("record");
+    let by = |d: Decision| {
+        recs.iter()
+            .find(|x| x.decision == d)
+            .cloned()
+            .expect("record")
+    };
     let ok = by(Decision::Allowed);
     assert_eq!((ok.host.as_str(), ok.port), (NPM, 443));
     assert_eq!((ok.bytes_out, ok.bytes_in), (10, 10));
     let nl = by(Decision::NotListed);
-    assert_eq!((nl.host.as_str(), nl.bytes_out, nl.bytes_in), ("exfil.example.com", 0, 0));
+    assert_eq!(
+        (nl.host.as_str(), nl.bytes_out, nl.bytes_in),
+        ("exfil.example.com", 0, 0)
+    );
     assert_eq!(by(Decision::NotPublic).host, "pypi.org");
 }
 
@@ -330,7 +352,14 @@ fn proxy_down_means_no_network_not_open_network() {
     let addr = r.proxy.addr();
     let env: HashMap<String, String> = r.proxy.sandbox_env().into_iter().collect();
     // Every proxy variable names this relay, and nothing is exempt from it.
-    for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+    for k in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
         assert_eq!(env.get(k), Some(&r.proxy.proxy_url()), "{k}");
     }
     for k in ["NO_PROXY", "no_proxy"] {
@@ -374,8 +403,10 @@ fn non_connect_requests_refused() {
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let c = base64::engine::general_purpose::STANDARD.encode(creds_of(&r.proxy));
     s.write_all(
-        format!("GET http://{NPM}/ HTTP/1.1\r\nHost: {NPM}\r\nProxy-Authorization: Basic {c}\r\n\r\n")
-            .as_bytes(),
+        format!(
+            "GET http://{NPM}/ HTTP/1.1\r\nHost: {NPM}\r\nProxy-Authorization: Basic {c}\r\n\r\n"
+        )
+        .as_bytes(),
     )
     .expect("send");
     let mut line = String::new();
@@ -420,12 +451,24 @@ fn compiled_allowlist_is_exact_public_names() {
     }
     let list = Allowlist::compiled();
     for name in COMPILED_ALLOWLIST {
-        assert!(!name.contains('*') && !name.starts_with('.'), "{name}: exact names only");
-        assert!(name.parse::<IpAddr>().is_err(), "{name}: no address literals");
+        assert!(
+            !name.contains('*') && !name.starts_with('.'),
+            "{name}: exact names only"
+        );
+        assert!(
+            name.parse::<IpAddr>().is_err(),
+            "{name}: no address literals"
+        );
         assert_eq!(*name, name.to_ascii_lowercase());
         assert!(list.allows(name, 443) && !list.allows(name, 80), "{name}");
-        assert!(list.allows(&name.to_ascii_uppercase(), 443), "{name}: case-insensitive");
-        assert!(list.allows(&format!("{name}."), 443), "{name}: trailing dot");
+        assert!(
+            list.allows(&name.to_ascii_uppercase(), 443),
+            "{name}: case-insensitive"
+        );
+        assert!(
+            list.allows(&format!("{name}."), 443),
+            "{name}: trailing dot"
+        );
     }
     assert!(!list.allows("localhost", 443));
 }
