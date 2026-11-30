@@ -138,6 +138,12 @@ impl Overlapped {
         Ok(())
     }
 
+    /// Cancels this process's pending I/O on the handle (a waiting read returns an error).
+    fn cancel(&self) {
+        // SAFETY: the handle is valid; cancelling when nothing is pending is harmless.
+        unsafe { CancelIoEx(self.raw(), null()) };
+    }
+
     /// Opens `path` (`\\.\pipe\...`) as a client.
     pub fn open(path: &str) -> io::Result<Overlapped> {
         let w = wide(path);
@@ -163,12 +169,16 @@ impl Overlapped {
     }
 }
 
-/// Splices a pipe and a TCP stream both ways until either side ends.
+/// Splices a pipe and a TCP stream both ways. A pipe has no half-close: when the TCP side ends,
+/// the pending pipe read is cancelled (repeatedly, until that direction has stopped) and the pipe
+/// is closed, so the other end sees the connection end instead of waiting forever.
 fn splice(p: Overlapped, t: TcpStream) {
     let p = Arc::new(p);
     let (p2, Ok(mut t2)) = (p.clone(), t.try_clone()) else {
         return;
     };
+    let stopped = Arc::new(AtomicBool::new(false));
+    let up_stopped = stopped.clone();
     let up = std::thread::spawn(move || {
         let mut b = vec![0u8; BUF as usize];
         loop {
@@ -182,6 +192,7 @@ fn splice(p: Overlapped, t: TcpStream) {
             }
         }
         let _ = t2.shutdown(Shutdown::Write);
+        up_stopped.store(true, Ordering::SeqCst);
     });
     let mut t = t;
     let mut b = vec![0u8; BUF as usize];
@@ -196,7 +207,13 @@ fn splice(p: Overlapped, t: TcpStream) {
         }
     }
     let _ = t.shutdown(Shutdown::Both);
+    while !stopped.load(Ordering::SeqCst) {
+        p.cancel();
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = up.join();
+    // The last reference: the pipe closes here.
+    drop(p);
 }
 
 /// The host-side end: a named pipe the session's container can open, forwarding to the relay.
