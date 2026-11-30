@@ -144,7 +144,8 @@ fn run(ctx: Option<usize>, user: &str, turns: Vec<AssistantTurn>, specs: Vec<Too
     let events = Events::default();
     let mut history = vec![];
     run_turn_with(&cfg(), &opts(ctx), &llm, &tools, &events, &StopFlag::default(), &mut history, user);
-    Run { requests: llm.requests(), core: core.0.lock().unwrap().clone(), events: events.0.into_inner().unwrap(), history }
+    let core_calls = core.0.lock().unwrap().clone();
+    Run { requests: llm.requests(), core: core_calls, events: events.0.into_inner().unwrap(), history }
 }
 
 fn names(req: &CompletionRequest) -> Vec<String> {
