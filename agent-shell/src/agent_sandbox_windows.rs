@@ -45,7 +45,9 @@
 //! the forwarder listens on 127.0.0.1:<port> inside the container (loopback between processes of
 //! one container works, measured) and sends every connection down the pipe to the session relay,
 //! the same `EgressProxy` and compiled allowlist as on macOS and Linux. A port without a bridge is
-//! refused.
+//! refused. The forwarder runs from a per-session copy in the scratch HOME, so an installed
+//! forwarder's permissions are never changed (a standard member cannot change them under
+//! Program Files).
 //!
 //! Not covered yet (later parts of L2-WP11b): git worktree admin folders, and the per-command
 //! runner on Windows (`crate::sandbox` still refuses there).
@@ -1167,6 +1169,25 @@ pub fn detect() -> Result<(), String> {
         .clone()
 }
 
+/// The forwarder's file name in the session's scratch HOME.
+const FORWARDER_NAME: &str = "citrate-egress-forward.exe";
+
+/// Copies `program` to `<home>\.citrate-sandbox\bin\<name>` and returns the copy. The scratch
+/// HOME belongs to the session, so nothing outside it changes.
+fn session_copy(program: &Path, home: &Path, name: &str) -> io::Result<PathBuf> {
+    if !program.is_absolute() || !program.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not an existing absolute file",
+            program.display()
+        )));
+    }
+    let dir = home.join(".citrate-sandbox").join("bin");
+    std::fs::create_dir_all(&dir)?;
+    let to = dir.join(name);
+    std::fs::copy(program, &to)?;
+    Ok(to)
+}
+
 /// Starts the agent `program args` inside the sandbox `spec` describes, with `env` added to the
 /// allowlisted environment. Refuses before anything starts if the spec fails
 /// [`AgentSandboxSpec::validate`], names a git worktree, `program` is not absolute, or any grant
@@ -1237,6 +1258,16 @@ pub fn spawn_agent_in(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
+    // The forwarder runs from a copy in the session's scratch HOME (granted below with the rest
+    // of it), so an installed binary's own permissions are never changed: a member cannot change
+    // them under Program Files.
+    let forwarder = match egress {
+        Some((_, b)) => Some(
+            session_copy(&b.forwarder, &home, FORWARDER_NAME)
+                .map_err(|e| format!("refused: cannot place the egress forwarder: {e}"))?,
+        ),
+        None => None,
+    };
     let apply = |c: &mut Container| -> io::Result<()> {
         let writes = spec.write_roots();
         for w in &writes {
@@ -1244,9 +1275,6 @@ pub fn spawn_agent_in(
         }
         for r in &spec.read_roots {
             c.grant(r, READ_MASK)?;
-        }
-        if let Some((_, b)) = egress {
-            c.grant(&b.forwarder, READ_MASK)?;
         }
         // Protections go after the grants, so the grants they cut off are already in place.
         let git = spec.worktree.join(".git");
@@ -1297,7 +1325,10 @@ pub fn spawn_agent_in(
                 plain_path(program).to_string_lossy().into_owned(),
             ];
             a.extend(args.iter().cloned());
-            (plain_path(&b.forwarder), a)
+            let Some(fwd) = &forwarder else {
+                return Err("refused: the egress forwarder was not placed".to_string());
+            };
+            (plain_path(fwd), a)
         }
     };
     launch(c, &exe, &argv, &plain_path(&spec.cwd), &vars, limits)
