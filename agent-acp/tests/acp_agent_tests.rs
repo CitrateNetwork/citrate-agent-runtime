@@ -351,3 +351,26 @@ async fn cancel_ends_the_turn_as_cancelled() {
         "stopped before the step budget"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_cap_is_enforced() {
+    let (v, _) = with_agent(builder(vec![]), |cx| async move {
+        // init_and_new opens the first session.
+        init_and_new(&cx).await?;
+        let mut ok = 1;
+        for _ in 1..agent_acp::MAX_SESSIONS + 2 {
+            let r = cx
+                .send_request(cast::<NewSessionRequest>(
+                    json!({"cwd": "/tmp/ws", "mcpServers": []}),
+                ))
+                .block_task()
+                .await;
+            if r.is_ok() {
+                ok += 1;
+            }
+        }
+        Ok(json!(ok))
+    })
+    .await;
+    assert_eq!(v, json!(agent_acp::MAX_SESSIONS));
+}

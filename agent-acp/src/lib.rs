@@ -229,7 +229,18 @@ pub async fn serve(
                     stop: Mutex::new(StopFlag::default()),
                     busy: AtomicBool::new(false),
                 };
-                sessions_of(&s_new).insert(sid.clone(), Arc::new(live));
+                {
+                    // The cap is checked again where the session is added, under one guard, so
+                    // two concurrent session/new calls never pass it together.
+                    let mut all = sessions_of(&s_new);
+                    if all.len() >= MAX_SESSIONS {
+                        drop(all);
+                        return responder.respond_with_error(
+                            Error::internal_error().data(json!("too many sessions")),
+                        );
+                    }
+                    all.insert(sid.clone(), Arc::new(live));
+                }
                 responder.respond(cast::<NewSessionResponse>(json!({"sessionId": sid}))?)
             },
             agent_client_protocol::on_receive_request!(),
