@@ -103,10 +103,15 @@ const HRESULT_ALREADY_EXISTS: i32 = 0x800700B7_u32 as i32;
 const KILLED_EXIT_CODE: u32 = 1;
 
 /// The parent variables the agent receives (names compared ignoring case): system names and
-/// folder paths a Windows program needs to start, none of them a credential. A launch without the
-/// profile folders fails with `ERROR_ENVVAR_NOT_FOUND` (measured, ADR); [`spawn_agent`] points the
-/// per-user ones at the scratch HOME.
+/// folder paths a Windows program needs to start, none of them a credential. An AppContainer
+/// launch without the per-user profile folders fails with `ERROR_ENVVAR_NOT_FOUND` (203, measured
+/// in the ADR and again here); [`spawn_agent`] points them at the scratch HOME.
 pub const CONTAINER_ENV: &[&str] = &[
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
     "ALLUSERSPROFILE",
     "ProgramData",
     "ProgramFiles",
