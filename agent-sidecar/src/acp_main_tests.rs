@@ -202,7 +202,10 @@ async fn an_acp_turn_runs_the_same_gates_as_an_http_turn() {
     assert_eq!(stop, json!("end_turn"));
     let text = chunks(&ups);
     assert!(!text.contains(addr), "the unchecked claim never reaches the client: {text}");
-    assert!(text.contains("[address removed"), "{text}");
+    assert!(
+        text.contains("no contract was deployed"),
+        "the check's own statement replaces the claim: {text}"
+    );
     // The same metering record an HTTP turn appends.
     let recs = mgr.metering().records().expect("metering records");
     assert_eq!(recs.len(), 1, "one metering record per turn");
