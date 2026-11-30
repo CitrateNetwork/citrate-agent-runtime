@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use citrate_agent_shell::agent_sandbox::AgentSandboxSpec;
+use citrate_agent_shell::agent_sandbox::{AgentSandboxSpec, EgressBridge};
 use citrate_agent_shell::agent_sandbox_windows::{self as wsb, WindowsLimits};
 
 const OP: &str = "CITRATE_WSB_OP";
@@ -701,4 +701,63 @@ fn the_session_leaves_every_permission_as_it_found_it() {
             "{r}: {a}"
         );
     }
+}
+
+/// An installed forwarder (as under Program Files): everyone and all application packages may read
+/// and run it, and nobody, its owner included, may change its permissions. A standard member cannot
+/// change such a file's DACL, so the session must not need to.
+#[test]
+fn a_forwarder_whose_permissions_cannot_change_still_starts() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let installed = s.base.join("outside\\installed");
+    std::fs::create_dir(&installed).expect("mkdir");
+    let fwd = installed.join("forward.exe");
+    std::fs::copy(probe_exe(&s.spec), &fwd).expect("copy");
+    let icacls = |args: &[&str]| {
+        std::process::Command::new("icacls")
+            .arg(&fwd)
+            .args(args)
+            .output()
+            .expect("icacls")
+    };
+    // Everyone (S-1-1-0) and all application packages (S-1-15-2-1) read and execute; OWNER
+    // RIGHTS (S-1-3-4) limits the owner to the same, so no one holds WRITE_DAC.
+    let set = icacls(&[
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-1-0:(RX)",
+        "*S-1-15-2-1:(RX)",
+        "*S-1-3-4:(RX)",
+    ]);
+    assert!(set.status.success(), "{set:?}");
+    // Control: this process cannot change it either.
+    let change = icacls(&["/grant", "*S-1-5-32-545:(R)"]);
+    assert!(
+        !change.status.success(),
+        "the forwarder's permissions should be unchangeable here: {change:?}"
+    );
+    let before = sddl(&fwd);
+    let mut spec = s.spec.clone();
+    spec.egress_port = Some(47_999);
+    spec.egress_bridge = Some(EgressBridge {
+        socket: PathBuf::from(format!(
+            r"\\.\pipe\citrate-wsb-installed-{}",
+            std::process::id()
+        )),
+        forwarder: canon(&fwd),
+    });
+    let agent = wsb::spawn_agent(
+        "wsb-test",
+        &spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    )
+    .unwrap_or_else(|e| panic!("the session needs no change to an installed forwarder: {e}"));
+    let _ = agent.wait_with_output(Duration::from_secs(30));
+    assert_eq!(sddl(&fwd), before, "the installed forwarder is untouched");
 }
