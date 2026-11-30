@@ -39,9 +39,16 @@
 //! profile is deleted. Windows also gives the container a private profile folder of its own
 //! (its `TEMP` may point there); it is deleted with the profile.
 //!
-//! Not covered yet (later parts of L2-WP11b): the egress relay channel (a named pipe, ADR decision
-//! 3; until then the agent has no network at all), git worktree admin folders, the per-command
-//! runner on Windows (`crate::sandbox` still refuses there), and a measured standard-user account.
+//! Network: none by default. With [`AgentSandboxSpec::egress_port`] and
+//! [`AgentSandboxSpec::egress_bridge`] (the session's `\\.\pipe\` name from `agent-egress`
+//! PipeBridge, and the `citrate-egress-forward` program), the agent runs as the forwarder's child;
+//! the forwarder listens on 127.0.0.1:<port> inside the container (loopback between processes of
+//! one container works, measured) and sends every connection down the pipe to the session relay,
+//! the same `EgressProxy` and compiled allowlist as on macOS and Linux. A port without a bridge is
+//! refused.
+//!
+//! Not covered yet (later parts of L2-WP11b): git worktree admin folders, and the per-command
+//! runner on Windows (`crate::sandbox` still refuses there).
 
 use crate::agent_sandbox::AgentSandboxSpec;
 use crate::sandbox::{SandboxSummary, SCRATCH_LABEL};
@@ -1161,11 +1168,18 @@ pub fn spawn_agent_in(
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
     spec.validate()?;
-    if spec.egress_port.is_some() {
-        return Err(
-            "refused: the egress relay has no channel into the Windows sandbox yet".to_string(),
-        );
-    }
+    // The relay's only way in is the session's pipe and the forwarder (`agent-egress`): a port
+    // without them would be an unchecked route, so it is refused.
+    let egress = match (spec.egress_port, &spec.egress_bridge) {
+        (None, _) => None,
+        (Some(port), Some(b)) => Some((port, b)),
+        (Some(_), None) => {
+            return Err(
+                "refused: an egress port on Windows needs the session's pipe and forwarder"
+                    .to_string(),
+            )
+        }
+    };
     if spec.git.is_some() {
         return Err(
             "refused: a git worktree's admin-folder protections are not built on Windows yet"
@@ -1190,6 +1204,9 @@ pub fn spawn_agent_in(
         }
         for r in &spec.read_roots {
             c.grant(r, READ_MASK)?;
+        }
+        if let Some((_, b)) = egress {
+            c.grant(&b.forwarder, READ_MASK)?;
         }
         // Protections go after the grants, so the grants they cut off are already in place.
         let git = spec.worktree.join(".git");
@@ -1226,14 +1243,24 @@ pub fn spawn_agent_in(
         ("LOCALAPPDATA".into(), local.into_os_string()),
     ];
     vars.extend(env.iter().cloned());
-    launch(
-        c,
-        &plain_path(program),
-        args,
-        &plain_path(&spec.cwd),
-        &vars,
-        limits,
-    )
+    // With egress, the agent runs as the forwarder's child: the forwarder listens on
+    // 127.0.0.1:<port> inside the container and sends each connection down the pipe.
+    let (exe, argv) = match egress {
+        None => (plain_path(program), args.to_vec()),
+        Some((port, b)) => {
+            let mut a = vec![
+                "--port".to_string(),
+                port.to_string(),
+                "--pipe".to_string(),
+                b.socket.to_string_lossy().into_owned(),
+                "--".to_string(),
+                plain_path(program).to_string_lossy().into_owned(),
+            ];
+            a.extend(args.iter().cloned());
+            (plain_path(&b.forwarder), a)
+        }
+    };
+    launch(c, &exe, &argv, &plain_path(&spec.cwd), &vars, limits)
     .map_err(|e| format!("refused: the agent could not start in its sandbox: {e}"))
 }
 

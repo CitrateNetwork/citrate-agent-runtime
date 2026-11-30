@@ -193,6 +193,7 @@ fn spec_for(base: &Path, read_roots: Vec<PathBuf>, deny_roots: Vec<PathBuf>) -> 
         deny_roots,
         cwd: base.join("wt"),
         egress_port: None,
+        egress_bridge: None,
     }
 }
 
@@ -464,7 +465,7 @@ fn the_process_limit_holds() {
 }
 
 #[test]
-fn an_egress_port_is_refused_until_the_windows_channel_exists() {
+fn an_egress_port_without_the_sessions_pipe_is_refused() {
     if !available() {
         return;
     }
