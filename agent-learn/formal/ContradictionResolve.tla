@@ -191,4 +191,20 @@ LedgerFalseIsRetracted ==
 LedgerTrueIsStanding ==
     up => \A m \in Mems : led[m] = "true" => mem[m] \in Standing
 
+\* Core calls a memory settled (`true`) only when nothing it still holds contradicts it: a
+\* memory that is still contested stays `both` until the member resolves it.
+LedgerTrueIsUncontested ==
+    \A m \in Mems : led[m] = "true" => con[m] = {}
+
+\* Why CoreGuard's `led[d] # "false"` (apply once; core's apply_resolution returns "unchanged"
+\* for a repeat, hermes_learn_tests.rs) is defence in depth here rather than load-bearing: wherever
+\* an applied resolution could be applied again, a repeat would drop nothing from `con` and could
+\* promote the kept memory only as CoreSettle would (it is still standing). LQ-WP10's mutant that
+\* drops the conjunct passes (ContradictionResolve_MutReapply.cfg, EXPECT: pass) for this reason.
+ReapplyOnlySettles ==
+    \A d \in Mems :
+        (up /\ mem[d] = "retracted" /\ led[d] = "false") =>
+            /\ \A o \in Mems : d \notin con[o]
+            /\ (led[kept[d]] = "both" /\ con[kept[d]] = {}) => mem[kept[d]] \in Standing
+
 =============================================================================
