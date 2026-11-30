@@ -69,7 +69,10 @@ pub const RECORD_KIND: &str = "egress.connect";
 pub const MAX_RELAYS: usize = 64;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// A tunnel with no bytes in either direction for this long is closed.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest host a record keeps (a DNS name's limit).
+const MAX_RECORD_HOST: usize = 253;
 const MAX_HEAD: u64 = 8 * 1024;
 const PROXY_USER: &str = "agent";
 
@@ -166,6 +169,8 @@ pub struct EgressConfig {
     pub connector: Arc<dyn Connector>,
     pub sink: Arc<dyn RecordSink>,
     pub records_per_minute: u32,
+    /// [`IDLE_TIMEOUT`] in production.
+    pub idle_timeout: Duration,
 }
 
 impl EgressConfig {
@@ -180,6 +185,7 @@ impl EgressConfig {
             connector: Arc::new(DirectConnector),
             sink,
             records_per_minute: 600,
+            idle_timeout: IDLE_TIMEOUT,
         }
     }
 }
@@ -323,10 +329,25 @@ impl Drop for EgressProxy {
     }
 }
 
+/// The host as a record keeps it: at most [`MAX_RECORD_HOST`] characters, anything that cannot be
+/// in a host name or an address literal replaced by `?` (records are rendered in the HIC outbox).
+fn record_host(host: &str) -> String {
+    host.chars()
+        .take(MAX_RECORD_HOST)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-:[]".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
 fn record(ctx: &Ctx, host: &str, port: u16, decision: Decision, out: u64, inn: u64) {
     ctx.recorder.emit(ConnectRecord {
         session: ctx.cfg.session.clone(),
-        host: host.to_string(),
+        host: record_host(host),
         port,
         decision,
         bytes_out: out,
@@ -441,23 +462,54 @@ fn serve(ctx: &Ctx, client: TcpStream) {
     let Ok(upstream) = ctx.cfg.connector.connect(addr, CONNECT_TIMEOUT) else {
         return refuse(ctx, client, 502, &host, port, Decision::ConnectFailed);
     };
-    let (out, inn) = tunnel(client, upstream, &leftover);
+    let (out, inn) = tunnel(client, upstream, &leftover, ctx.cfg.idle_timeout);
     record(ctx, &host, port, Decision::Allowed, out, inn);
 }
 
-/// Copies until EOF or idle timeout, then half-closes `dst`.
-fn pump(mut src: TcpStream, mut dst: TcpStream) -> u64 {
+/// When the tunnel last carried a byte in either direction, shared by both pumps.
+struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+    idle: Duration,
+}
+
+impl Activity {
+    fn touch(&self) {
+        self.last_ms
+            .store(self.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+    }
+    fn idle(&self) -> bool {
+        let now = self.start.elapsed().as_millis() as u64;
+        now.saturating_sub(self.last_ms.load(Ordering::SeqCst)) >= self.idle.as_millis() as u64
+    }
+}
+
+/// Copies until EOF, an error, or the tunnel is idle both ways, then half-closes `dst`. A read
+/// timeout is only a tick: traffic the other way keeps this direction open.
+fn pump(mut src: TcpStream, mut dst: TcpStream, act: &Activity) -> u64 {
     let mut n = 0u64;
     let mut buf = [0u8; 16 * 1024];
     loop {
         match src.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(k) => {
                 if dst.write_all(&buf[..k]).is_err() {
                     break;
                 }
                 n += k as u64;
+                act.touch();
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if act.idle() {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
     let _ = dst.shutdown(Shutdown::Write);
@@ -465,9 +517,20 @@ fn pump(mut src: TcpStream, mut dst: TcpStream) -> u64 {
 }
 
 /// The tunnel: bytes both ways, untouched. Returns (agent to host, host to agent).
-fn tunnel(mut client: TcpStream, mut upstream: TcpStream, leftover: &[u8]) -> (u64, u64) {
-    let ok = client.set_read_timeout(Some(IDLE_TIMEOUT)).is_ok()
-        && upstream.set_read_timeout(Some(IDLE_TIMEOUT)).is_ok()
+fn tunnel(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    leftover: &[u8],
+    idle: Duration,
+) -> (u64, u64) {
+    let tick = (idle / 4).clamp(Duration::from_millis(20), Duration::from_secs(30));
+    let act = Arc::new(Activity {
+        start: Instant::now(),
+        last_ms: AtomicU64::new(0),
+        idle,
+    });
+    let ok = client.set_read_timeout(Some(tick)).is_ok()
+        && upstream.set_read_timeout(Some(tick)).is_ok()
         && client
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .is_ok()
@@ -475,8 +538,9 @@ fn tunnel(mut client: TcpStream, mut upstream: TcpStream, leftover: &[u8]) -> (u
     let (Ok(c2), Ok(u2), true) = (client.try_clone(), upstream.try_clone(), ok) else {
         return (0, 0);
     };
-    let up = std::thread::spawn(move || pump(c2, u2));
-    let inn = pump(upstream, client);
+    let up_act = act.clone();
+    let up = std::thread::spawn(move || pump(c2, u2, &up_act));
+    let inn = pump(upstream, client, &act);
     let out = up.join().unwrap_or(0) + leftover.len() as u64;
     (out, inn)
 }
