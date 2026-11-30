@@ -25,7 +25,9 @@
 //!   own git (outside the sandbox) read agent-written config. On macOS no `.git` anywhere in the
 //!   worktree can be written (case-insensitively), so the agent cannot `git init` there either.
 //! - The admin folder's `commondir`, `gitdir`, `config.worktree`, `locked`, `HEAD` and index
-//!   cannot be written.
+//!   cannot be written, and its `info` folder is read only. `commondir`, `gitdir`, `HEAD` and the
+//!   index must exist as plain files at launch (a spec without one is refused), so none can be
+//!   created from inside the sandbox either.
 //! - The shared git folder is read only: its config, hooks, refs and objects included. A git
 //!   commit inside the sandbox therefore fails; the session's changes stay in the worktree for
 //!   Core to review and keep at close (L1-WP04).
@@ -100,6 +102,14 @@ const ADMIN_PROTECTED: &[&str] = &[
     "HEAD",
     "index",
 ];
+
+/// Of those, the ones every linked worktree has; a spec whose admin folder lacks one (or holds a
+/// link in its place) is refused, so the agent can never create one from inside the sandbox.
+const ADMIN_REQUIRED: &[&str] = &["commondir", "gitdir", "HEAD", "index"];
+
+/// The admin folder's `info` folder (per-worktree settings such as `sparse-checkout`): read only,
+/// and never a link.
+const ADMIN_INFO: &str = "info";
 
 /// The unprivileged user and group the agent is inside the Linux sandbox (`nobody`).
 pub const AGENT_ID: &str = "65534";
@@ -218,6 +228,7 @@ impl AgentSandboxSpec {
                 }
             }
             check_pointer(&self.worktree, &g.admin_dir)?;
+            check_admin_files(&g.admin_dir)?;
         }
         Ok(())
     }
@@ -268,6 +279,25 @@ fn check_pointer(worktree: &Path, admin: &Path) -> Result<(), String> {
         return Err("refused: the worktree's .git points at another git folder".to_string());
     }
     Ok(())
+}
+
+/// The admin folder holds every [`ADMIN_REQUIRED`] file as a plain file, and its `info` is a
+/// real folder or absent.
+fn check_admin_files(admin: &Path) -> Result<(), String> {
+    for name in ADMIN_REQUIRED {
+        let plain = std::fs::symlink_metadata(admin.join(name)).is_ok_and(|m| m.is_file());
+        if !plain {
+            return Err(format!(
+                "refused: the worktree admin folder has no plain {name} file (Core launches only a complete worktree)"
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(admin.join(ADMIN_INFO)) {
+        Ok(m) if !m.is_dir() => Err(format!(
+            "refused: the worktree admin folder's {ADMIN_INFO} is not a plain folder"
+        )),
+        _ => Ok(()),
+    }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -363,6 +393,10 @@ pub fn agent_seatbelt_profile(spec: &AgentSandboxSpec) -> String {
         p.push_str(&format!(
             "(deny file-write* (require-all (subpath (param \"A\")) (regex #\"/({})$\")))\n",
             names.join("|")
+        ));
+        p.push_str(&format!(
+            "(deny file-write* (require-all (subpath (param \"A\")) (regex #\"/{}(/[^/]+)?$\")))\n",
+            ci(ADMIN_INFO)
         ));
     }
     let hooks = format!("/{git}/{}", ci("hooks"));
@@ -493,6 +527,14 @@ pub fn agent_bwrap_command(
                 // Missing: an empty read-only stand-in, so the agent cannot create one.
                 push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), f.as_os_str()]);
             }
+        }
+        // `validate` refused a linked `info`, so it is a real folder or absent.
+        let info = g.admin_dir.join(ADMIN_INFO);
+        if info.is_dir() {
+            push(&["--ro-bind".as_ref(), info.as_os_str(), info.as_os_str()]);
+        } else {
+            push(&["--tmpfs".as_ref(), info.as_os_str()]);
+            push(&["--remount-ro".as_ref(), info.as_os_str()]);
         }
     }
     // Hooks folders of repositories in the other writable folders (the worktree's `.git` is
