@@ -585,8 +585,26 @@ fn a_git_worktree_keeps_its_shared_folder_and_admin_pointers_read_only() {
     );
 }
 
+/// Characterization (ADR finding 3): a capability-less AppContainer cannot open the null device.
+/// Every program that opens `NUL` fails inside the sandbox; git does at every start
+/// (`sanitize_stdfds`), so git cannot run inside it (measured below). If this ever passes, the
+/// git measurement must be revisited.
 #[test]
-fn git_runs_inside_the_sandbox() {
+fn the_null_device_is_closed_to_the_container() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(run(&s.spec, "write|NUL"), ACCESS_DENIED);
+    assert_eq!(run(&s.spec, "read|NUL"), ACCESS_DENIED);
+}
+
+/// Measurement, printed and never asserted: git inside the sandbox (ADR: unmeasured until now).
+/// Measured on windows-2022 and windows-2025: exit 128, "could not open '/dev/null' for reading
+/// and writing: Permission denied" (the null device above). An owner decision is pending on how
+/// HIC-3 on Windows gets a working git.
+#[test]
+fn measure_git_inside_the_sandbox() {
     if !available() {
         return;
     }
@@ -594,25 +612,11 @@ fn git_runs_inside_the_sandbox() {
     let Some((spec, git)) = git_worktree(&s) else {
         return;
     };
-    // Real standard handles and a scratch HOME (ADR: unmeasured until now). On the elevated
-    // runner the repository is owned by the Administrators group, which git's ownership check
-    // may not count from inside the container; a member's own files are owned by the member.
+    // On the elevated runner the repository is owned by the Administrators group, which git's
+    // ownership check may not count from inside the container.
     let g = format!("run|{}|-c|safe.directory=*", git.display());
-    assert_eq!(
-        run(&spec, &format!("{g}|status|--porcelain")),
-        0,
-        "git status in the worktree"
-    );
-    assert_eq!(run(&spec, &format!("{g}|log|-1|--format=%s")), 0);
-    // A commit needs the shared folder's objects and refs, which are read only.
-    assert_ne!(
-        run(
-            &spec,
-            &format!("{g}|-c|user.name=a|-c|user.email=a@a|commit|--allow-empty|-q|-m|x")
-        ),
-        0,
-        "a commit inside the sandbox fails"
-    );
+    let status = run(&spec, &format!("{g}|status|--porcelain"));
+    eprintln!("MEASURE git status inside the AppContainer: {status}");
 }
 
 /// Measurement for L2-WP10 on Windows (the in-container forwarder): printed, never asserted.

@@ -43,6 +43,10 @@
 //! profile is deleted. Windows also gives the container a private profile folder of its own
 //! (its `TEMP` may point there); it is deleted with the profile.
 //!
+//! Known limit (measured): a capability-less AppContainer cannot open the null device (`NUL`),
+//! so a program that opens it fails inside the sandbox. Git does so at every start, so git does
+//! not run inside it yet; how HIC-3 on Windows gets a working git is an open decision.
+//!
 //! Not covered yet (later parts of L2-WP11b): the egress relay channel (a named pipe, ADR decision
 //! 3; until then the agent has no network at all), the per-command
 //! runner on Windows (`crate::sandbox` still refuses there), and a measured standard-user account.
