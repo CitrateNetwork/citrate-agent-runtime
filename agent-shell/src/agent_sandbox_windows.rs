@@ -69,7 +69,7 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, AddAce, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+    AclSizeInformation, AddAce, EqualSid, FreeSid, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenAppContainerSid,
     TokenIsAppContainer, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
     DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -225,26 +225,28 @@ fn aces(dacl: *const ACL) -> io::Result<Vec<Vec<u8>>> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `dacl` is a valid, non-null ACL whose first `AclBytesInUse` bytes are its header
+    // and ACEs (GetAclInformation above).
+    let raw = unsafe { std::slice::from_raw_parts(dacl as *const u8, size.AclBytesInUse as usize) };
+    parse_aces(raw, size.AceCount)
+}
+
+/// The ACEs of an ACL given as its bytes in use (an 8-byte header, then each ACE, whose size is
+/// in its header). Refuses anything that does not fit.
+fn parse_aces(raw: &[u8], count: u32) -> io::Result<Vec<Vec<u8>>> {
+    let bad = || io::Error::other("an ACL whose ACEs do not fit it");
     let mut out = Vec::new();
-    for i in 0..size.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: `i` is below the ACE count of a valid ACL.
-        if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
+    let mut off = size_of::<ACL>();
+    for _ in 0..count {
+        let head = raw
+            .get(off..off + size_of::<ACE_HEADER>())
+            .ok_or_else(bad)?;
+        let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
+        if len < size_of::<ACE_HEADER>() {
+            return Err(bad());
         }
-        if ace.is_null() {
-            return Err(io::Error::other("GetAce returned no ACE"));
-        }
-        // SAFETY: GetAce succeeded and returned a non-null pointer to an ACE inside `dacl`, which
-        // starts with its header.
-        let h = unsafe { std::ptr::read_unaligned(ace as *const ACE_HEADER) };
-        let len = usize::from(h.AceSize);
-        if len < size_of::<ACE_HEADER>() || len > size.AclBytesInUse as usize {
-            return Err(io::Error::other("an ACE with an impossible size"));
-        }
-        // SAFETY: the header says the ACE is `len` bytes, all inside the ACL (checked above).
-        let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, len) };
-        out.push(bytes.to_vec());
+        out.push(raw.get(off..off + len).ok_or_else(bad)?.to_vec());
+        off += len;
     }
     Ok(out)
 }
@@ -293,6 +295,10 @@ pub struct Container {
     granted: Vec<Vec<u16>>,
     isolated: Vec<Isolated>,
 }
+
+// SAFETY: the SID is a heap allocation owned by this value alone (freed once, in Drop) and only
+// read after creation; the rest is plain data. Moving it to another thread is sound.
+unsafe impl Send for Container {}
 
 impl Container {
     /// A new profile `name` (at most 64 characters). One left behind under the same name is never
@@ -536,9 +542,10 @@ impl Drop for Container {
 }
 
 fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: `p` is NUL-terminated; `dacl` points into `sd`, which the caller frees.
+    let mut dacl = std::mem::MaybeUninit::<*mut ACL>::uninit();
+    let mut sd = std::mem::MaybeUninit::<PSECURITY_DESCRIPTOR>::uninit();
+    // SAFETY: `p` is NUL-terminated; on success both outputs are written (`dacl` points into
+    // `sd`, which the caller frees).
     let rc = unsafe {
         GetNamedSecurityInfoW(
             p.as_ptr(),
@@ -546,15 +553,16 @@ fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
             DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
-            &mut dacl,
+            dacl.as_mut_ptr(),
             null_mut(),
-            &mut sd,
+            sd.as_mut_ptr(),
         )
     };
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
-    Ok((dacl, sd))
+    // SAFETY: the call succeeded, so it wrote both.
+    Ok(unsafe { (dacl.assume_init(), sd.assume_init()) })
 }
 
 fn write_dacl(p: &[u16], dacl: *const ACL, info: u32) -> io::Result<()> {
@@ -1255,6 +1263,33 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.len() <= 64, "{a}");
         assert!(!a.contains('/'));
+    }
+
+    #[test]
+    fn parse_aces_refuses_what_does_not_fit() {
+        let mut acl = vec![2u8, 0, 0, 0, 0, 0, 0, 0];
+        acl.extend([0u8, 0, 12, 0, 1, 0, 0, 0, 9, 9, 9, 9]);
+        assert_eq!(parse_aces(&acl, 1).expect("one").len(), 1);
+        assert!(
+            parse_aces(&acl, 2).is_err(),
+            "a second ACE that is not there"
+        );
+        let mut short = acl.clone();
+        short[10] = 2;
+        assert!(
+            parse_aces(&short, 1).is_err(),
+            "an ACE smaller than its header"
+        );
+        let mut long = acl.clone();
+        long[10] = 40;
+        assert!(parse_aces(&long, 1).is_err(), "an ACE past the end");
+    }
+
+    #[test]
+    fn a_running_agent_can_move_to_another_thread() {
+        fn send<T: Send>() {}
+        send::<WindowsAgent>();
+        send::<Container>();
     }
 
     #[test]
