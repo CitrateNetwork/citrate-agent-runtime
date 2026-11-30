@@ -583,6 +583,7 @@ fn git_worktree(s: &Session) -> Option<(AgentSandboxSpec, PathBuf)> {
         .find(|p| p.is_file());
     let Some(git) = git else {
         assert!(!required(), "git is not installed on this runner");
+        eprintln!("skipping: git is not installed on this runner");
         return None;
     };
     let repo = s.base.join("outside\\repo");
