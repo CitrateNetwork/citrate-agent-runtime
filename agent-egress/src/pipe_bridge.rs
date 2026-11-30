@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE,
+    LocalFree, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -174,11 +174,18 @@ impl Overlapped {
 }
 
 impl Overlapped {
-    /// [`Overlapped::open`], waiting up to `within` while every instance is in use.
+    /// [`Overlapped::open`], waiting up to `within` while every instance is in use, or while
+    /// the name is briefly absent (all instances had closed and the bridge is making the next).
     pub fn open_waiting(path: &str, within: Duration) -> io::Result<Overlapped> {
         let end = std::time::Instant::now() + within;
         loop {
             match Overlapped::open(path) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+                        && std::time::Instant::now() < end =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     let left = end.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() {
