@@ -2596,6 +2596,8 @@ async fn start_track_workflow(
 }
 
 #[cfg(test)]
+mod acp_main_tests;
+#[cfg(test)]
 mod anchor_records_route_tests;
 #[cfg(test)]
 mod anchor_route_tests;
