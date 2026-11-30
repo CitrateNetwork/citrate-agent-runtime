@@ -669,6 +669,40 @@ fn a_git_worktree_keeps_its_shared_folder_and_admin_pointers_read_only() {
     );
 }
 
+#[test]
+fn a_linked_admin_file_is_refused_not_followed() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let Some((spec, _git)) = git_worktree(&s) else {
+        return;
+    };
+    let locked = s.base.join("outside\\repo\\.git\\worktrees\\wt\\locked");
+    let st = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&locked)
+        .arg(s.base.join("outside"))
+        .status()
+        .expect("mklink");
+    assert!(st.success(), "junction created");
+    let before = sddl(&s.base.join("outside"));
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    );
+    assert!(r.is_err(), "a junction at `locked` refuses the launch");
+    assert_eq!(
+        before,
+        sddl(&s.base.join("outside")),
+        "its target is left as it was"
+    );
+}
+
 /// Characterization (ADR finding 3): a capability-less AppContainer cannot open the null device.
 /// Every program that opens `NUL` fails inside the sandbox; git does at every start
 /// (`sanitize_stdfds`), so git cannot run inside it (measured below). If this ever passes, the
