@@ -34,7 +34,8 @@
 (*                          its day                                        *)
 (*   NoDoubleAnchor         no record is in two ledger entries             *)
 (*   NoRebatchDifferentRoot a day is never recorded with two roots         *)
-(*   IncompleteNeverAnchored a partly pruned day never gets a root         *)
+(*   IncompleteNeverAnchored a partly pruned day never gets a root, in the  *)
+(*                          ledger entry or the anchored history           *)
 (* Liveness:                                                               *)
 (*   EveryRecordEventuallyBatchedOrReported                                *)
 (***************************************************************************)
@@ -173,8 +174,12 @@ NoDoubleAnchor ==
 NoRebatchDifferentRoot ==
     \A h1, h2 \in history : h1[1] = h2[1] => h1 = h2
 
+\* Neither in the anchored history nor in the ledger entry itself (the Rust ledger refuses an
+\* incomplete entry with a tree root or commitment: "an incomplete day carries a root").
 IncompleteNeverAnchored ==
-    \A d \in Days : ledger[d].st = "incomplete" => \A h \in history : h[1] # d
+    \A d \in Days : ledger[d].st = "incomplete" =>
+        /\ ledger[d].root = NoRoot
+        /\ \A h \in history : h[1] # d
 
 Covered(i) ==
     /\ i <= Len(recs)
