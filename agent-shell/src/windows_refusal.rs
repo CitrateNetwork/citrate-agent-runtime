@@ -137,6 +137,8 @@ mod tests {
             r"cannot open \\.\NUL: Access is denied. (os error 5)",
             "Error: EPERM: operation not permitted, open 'NUL'",
             "open NUL: Access is denied.",
+            // Measured on windows-2022 and windows-2025: Rust's Stdio::null() inside the container.
+            "failed to open NUL device for child stdin: Access is denied. (os error 5)",
         ] {
             assert!(null_device_failure(s.as_bytes()), "{s}");
         }
