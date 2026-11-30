@@ -33,6 +33,7 @@ pub mod escalation;
 pub mod files;
 pub mod git_identity;
 pub mod grants;
+pub mod hic_policy;
 pub mod hic_records;
 pub mod host_sets;
 pub mod learn;

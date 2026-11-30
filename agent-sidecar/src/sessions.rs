@@ -396,6 +396,12 @@ pub struct CreateSessionReq {
     /// Absent = none: those commands ask everywhere.
     #[serde(default)]
     pub auto_approve_opt_ins: Vec<crate::auto_approve::OptInDoc>,
+    /// L2-WP07: core's session policy document ([`crate::hic_policy`]): the session's HIC
+    /// level. The sidecar's auto-approve list applies only at HIC-1; at any other level core
+    /// decides every command. Absent = HIC-1 (as before); a document the sidecar does not
+    /// understand refuses the session.
+    #[serde(default)]
+    pub hic_policy: Option<serde_json::Value>,
     /// Store daemons (citrate-core #356): the sidecar-hosted tool sets this session may use, by
     /// canonical name ([`crate::host_sets::HostSet::name`]). Present = ONLY these sets are offered
     /// and callable (deny by default; `[]` = none); every other set's tools are absent and a call
@@ -1702,6 +1708,9 @@ impl SessionManager {
         } else {
             self.branch_taint_sources(&req.branch_of)
         };
+        // L2-WP07: the session's HIC level, before anything is built.
+        let hic = crate::hic_policy::SessionHic::from_doc(req.hic_policy.as_ref())
+            .map_err(SessionError::Invalid)?;
         // Store daemons (citrate-core #356): the host tool sets this session may use.
         let host_sets =
             HostSets::from_allowlist(req.tool_sets.as_deref()).map_err(SessionError::Invalid)?;
@@ -1956,6 +1965,7 @@ impl SessionManager {
                         .map_err(SessionError::Invalid)?
                         .with_opt_ins(&req.auto_approve_opt_ins)
                         .map_err(SessionError::Invalid)?
+                        .with_hic(hic)
                         .with_records(self.records.clone()),
                 ))
             }
