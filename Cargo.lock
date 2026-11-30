@@ -1574,7 +1574,7 @@ dependencies = [
 [[package]]
 name = "citrate-pqc"
 version = "0.1.0"
-source = "git+https://github.com/CitrateNetwork/citrate-pqc.git?rev=7bb317a3bc62bba4f2bad52c62877a1d24ba90ac#7bb317a3bc62bba4f2bad52c62877a1d24ba90ac"
+source = "git+https://github.com/CitrateNetwork/citrate-pqc.git?rev=d5327a87ba7795c1fc6fc6414be65cc174a1a5a9#d5327a87ba7795c1fc6fc6414be65cc174a1a5a9"
 dependencies = [
  "aes",
  "aes-gcm",
