@@ -124,3 +124,120 @@ fn sandbox_cannot_reach_any_other_port() {
     }
     assert!(other.accept().is_err(), "nothing reached the host listener");
 }
+
+// ---------------------------------------------------------------- the whole chain, live
+
+struct OneName;
+impl citrate_agent_egress::Resolver for OneName {
+    fn resolve(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        match host {
+            "registry.npmjs.org" => Ok(vec!["104.16.1.34".parse().expect("ip")]),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such host",
+            )),
+        }
+    }
+}
+
+/// Dials a local echo server whatever address the relay checked.
+struct ToEcho(std::net::SocketAddr);
+impl citrate_agent_egress::Connector for ToEcho {
+    fn connect(
+        &self,
+        _addr: std::net::SocketAddr,
+        _t: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        std::net::TcpStream::connect(self.0)
+    }
+}
+
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<citrate_agent_egress::ConnectRecord>>);
+impl citrate_agent_egress::RecordSink for Kept {
+    fn record(&self, r: citrate_agent_egress::ConnectRecord) {
+        self.0.lock().expect("lock").push(r);
+    }
+}
+
+fn echo_server() -> std::net::SocketAddr {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let a = l.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let mut b = [0u8; 1024];
+                while let Ok(n) = s.read(&mut b) {
+                    if n == 0 || s.write_all(&b[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    a
+}
+
+/// The agent, under bubblewrap, speaks CONNECT to the forwarder's port; the bytes go through the
+/// bridge socket to the real relay, which checks the session token and the list, then tunnels.
+#[test]
+fn the_agent_reaches_a_listed_host_only_through_the_real_relay() {
+    use base64::Engine as _;
+    let Some(b) = backend() else { return };
+    let kept = std::sync::Arc::new(Kept::default());
+    let mut cfg = citrate_agent_egress::EgressConfig::new("live-1", kept.clone());
+    cfg.resolver = std::sync::Arc::new(OneName);
+    cfg.connector = std::sync::Arc::new(ToEcho(echo_server()));
+    let proxy = citrate_agent_egress::EgressProxy::start(cfg).expect("relay");
+    let url = proxy.proxy_url();
+    let creds = url
+        .strip_prefix("http://")
+        .and_then(|r| r.split_once('@'))
+        .map(|(u, _)| u.to_string())
+        .expect("credentials");
+    let basic = base64::engine::general_purpose::STANDARD.encode(creds);
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let base = canon(dir.path());
+    for d in ["wt", "home"] {
+        std::fs::create_dir(base.join(d)).expect("mkdir");
+    }
+    let bridge = UnixBridge::start(&base.join("egress"), proxy.addr()).expect("bridge");
+    let port = 47812;
+    let spec = AgentSandboxSpec {
+        worktree: base.join("wt"),
+        git: None,
+        scratch_home: base.join("home"),
+        state_dirs: vec![],
+        read_roots: vec![],
+        deny_roots: vec![],
+        cwd: base.join("wt"),
+        egress_port: Some(port),
+        egress_bridge: Some(EgressBridge {
+            socket: canon(bridge.socket_path()),
+            forwarder: canon(Path::new(env!("CARGO_BIN_EXE_citrate-egress-forward"))),
+        }),
+    };
+    let ask = |target: &str, auth: &str| -> String {
+        let script = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{port} || exit 9; \
+             printf 'CONNECT {target} HTTP/1.1\\r\\n{auth}\\r\\n' >&3; \
+             IFS= read -r status <&3; printf '%s|' \"$status\"; \
+             case \"$status\" in *' 200 '*) read -r _ <&3; printf ping >&3; head -c 4 <&3;; esac"
+        );
+        let mut c = agent_command(&b, &spec, Path::new("/bin/bash"), &["-c".into(), script])
+            .expect("agent command");
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(spec.base_env());
+        String::from_utf8_lossy(&c.output().expect("spawn").stdout).into_owned()
+    };
+    let auth = format!("Proxy-Authorization: Basic {basic}\\r\\n");
+    let ok = ask("registry.npmjs.org:443", &auth);
+    assert!(ok.contains(" 200 ") && ok.ends_with("|ping"), "{ok:?}");
+    assert!(ask("exfil.example.com:443", &auth).contains(" 403 "));
+    assert!(ask("registry.npmjs.org:443", "").contains(" 407 "));
+    let recs = kept.0.lock().expect("lock").clone();
+    assert!(recs.iter().all(|r| r.session == "live-1"), "{recs:?}");
+}
