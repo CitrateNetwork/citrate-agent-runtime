@@ -20,9 +20,12 @@ fn cast<T: serde::de::DeserializeOwned>(v: Value) -> T {
 struct Scripted {
     turns: Vec<AssistantTurn>,
     calls: Mutex<usize>,
+    /// The messages of the latest model request (WP07c: a loaded session's history reaches it).
+    last: Mutex<Vec<Message>>,
 }
 impl LlmClient for Scripted {
-    fn complete(&self, _req: &CompletionRequest) -> Result<AssistantTurn, LlmError> {
+    fn complete(&self, req: &CompletionRequest) -> Result<AssistantTurn, LlmError> {
+        *self.last.lock().unwrap() = req.messages.clone();
         let mut n = self.calls.lock().unwrap();
         let t = self
             .turns
@@ -46,8 +49,21 @@ impl ToolHost for Fixed {
 struct Builder {
     llm: Arc<Scripted>,
     seen: Mutex<Vec<NewSession>>,
+    /// WP07c: a history store, as the sidecar keeps one; `None` keeps nothing.
+    store: Option<Mutex<std::collections::HashMap<String, Vec<Message>>>>,
 }
 impl SessionBuilder for Builder {
+    fn keeps_history(&self) -> bool {
+        self.store.is_some()
+    }
+    fn save(&self, id: &str, history: &[Message]) {
+        if let Some(s) = &self.store {
+            s.lock().unwrap().insert(id.to_string(), history.to_vec());
+        }
+    }
+    fn load(&self, id: &str) -> Option<Vec<Message>> {
+        self.store.as_ref()?.lock().unwrap().get(id).cloned()
+    }
     fn build(&self, s: &NewSession) -> Result<BuiltSession, String> {
         self.seen.lock().unwrap().push(s.clone());
         let spec = ToolSpec {
@@ -80,8 +96,22 @@ fn builder(turns: Vec<AssistantTurn>) -> Arc<Builder> {
         llm: Arc::new(Scripted {
             turns,
             calls: Mutex::new(0),
+            last: Mutex::new(vec![]),
         }),
         seen: Mutex::new(vec![]),
+        store: None,
+    })
+}
+
+fn builder_with_store(turns: Vec<AssistantTurn>) -> Arc<Builder> {
+    Arc::new(Builder {
+        llm: Arc::new(Scripted {
+            turns,
+            calls: Mutex::new(0),
+            last: Mutex::new(vec![]),
+        }),
+        seen: Mutex::new(vec![]),
+        store: Some(Mutex::new(Default::default())),
     })
 }
 
@@ -373,4 +403,118 @@ async fn the_session_cap_is_enforced() {
     })
     .await;
     assert_eq!(v, json!(agent_acp::MAX_SESSIONS));
+}
+
+// ---------------------------------------------------------------------------------------------
+// L1-WP07c: session/load from the saved history
+// ---------------------------------------------------------------------------------------------
+
+async fn load(
+    cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    sid: &str,
+) -> Result<(), Error> {
+    cx.send_request(
+        cast::<agent_client_protocol::v1::schema::LoadSessionRequest>(
+            json!({"sessionId": sid, "cwd": "/tmp/ws", "mcpServers": []}),
+        ),
+    )
+    .block_task()
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_advertises_load_only_with_a_store() {
+    let (init, _) = with_agent(builder_with_store(vec![]), |cx| async move {
+        Ok(init_and_new(&cx).await?.0)
+    })
+    .await;
+    assert_eq!(
+        init.pointer("/agentCapabilities/loadSession"),
+        Some(&json!(true)),
+        "{init}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_load_resumes_saved_history() {
+    let b = builder_with_store(vec![AssistantTurn::text("Noted: 42.")]);
+    // First connection: one turn, then the client goes away.
+    let (sid, _) = with_agent(b.clone(), |cx| async move {
+        let (_, sid) = init_and_new(&cx).await?;
+        prompt(&cx, &sid, "remember 42").await?;
+        Ok(json!(sid))
+    })
+    .await;
+    let sid = sid.as_str().expect("a session id").to_string();
+    // Second connection (as after a restart of the client): load it, then ask again.
+    let s2 = sid.clone();
+    let (stop, ups) = with_agent(b.clone(), |cx| async move {
+        cx.send_request(cast::<InitializeRequest>(
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        ))
+        .block_task()
+        .await?;
+        load(&cx, &s2).await?;
+        prompt(&cx, &s2, "what did I ask you to remember?").await
+    })
+    .await;
+    assert_eq!(stop, json!("end_turn"));
+    let replay: Vec<(String, String)> = ups
+        .iter()
+        .filter_map(|u| {
+            Some((
+                u["sessionUpdate"].as_str()?.to_string(),
+                u.pointer("/content/text")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        replay[0],
+        ("user_message_chunk".to_string(), "remember 42".to_string()),
+        "{replay:?}"
+    );
+    assert_eq!(
+        replay[1],
+        ("agent_message_chunk".to_string(), "Noted: 42.".to_string()),
+        "{replay:?}"
+    );
+    let seen: Vec<String> = b
+        .llm
+        .last
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert!(
+        seen.iter().any(|c| c == "remember 42"),
+        "the loaded history reaches the model: {seen:?}"
+    );
+    assert!(seen.iter().any(|c| c == "Noted: 42."), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_of_an_unknown_session_is_an_error() {
+    let (v, _) = with_agent(builder_with_store(vec![]), |cx| async move {
+        init_and_new(&cx).await?;
+        Ok(json!(load(&cx, "hermes-never-made").await.is_err()))
+    })
+    .await;
+    assert_eq!(v, json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_ids_differ_across_agent_processes() {
+    // Two agents (as two processes would be) never hand out the same id, so a saved history is
+    // never loaded into another session.
+    let (a, _) = with_agent(builder(vec![]), |cx| async move {
+        Ok(json!(init_and_new(&cx).await?.1))
+    })
+    .await;
+    let (b, _) = with_agent(builder(vec![]), |cx| async move {
+        Ok(json!(init_and_new(&cx).await?.1))
+    })
+    .await;
+    assert_ne!(a, b);
 }
