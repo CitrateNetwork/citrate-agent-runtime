@@ -20,8 +20,12 @@
 //!   inheritance are put back at the end. That covers the deny roots inside a granted root, the
 //!   worktree's `.git` (pointer file or folder: readable, never writable, deletable or renamable),
 //!   and the `.env*` files at the top of the worktree at launch (neither readable nor writable,
-//!   except `.env.example` and `.env.sample`: the Linux backend's coverage). A git worktree spec
-//!   ([`AgentSandboxSpec::git`]) is refused until its admin-folder protections exist here.
+//!   except `.env.example` and `.env.sample`: the Linux backend's coverage). For a git worktree
+//!   ([`AgentSandboxSpec::git`]) the shared git folder is granted read only, the admin folder
+//!   read and write, and its `commondir`, `gitdir`, `config.worktree`, `locked`, `HEAD`, index and
+//!   `info` folder are cut off read only (a missing `config.worktree` gets an empty read-only
+//!   stand-in for the session); hooks folders at launch in the other writable folders are read
+//!   only. The same set the bubblewrap backend makes read only.
 //! - **A Job Object** with `KILL_ON_JOB_CLOSE`, no breakaway, `DIE_ON_UNHANDLED_EXCEPTION`, a bound
 //!   on live processes ([`WindowsLimits`]), an optional bound on committed memory, and the UI
 //!   restrictions (no clipboard, no other processes' window handles, no system settings, no
@@ -40,10 +44,10 @@
 //! (its `TEMP` may point there); it is deleted with the profile.
 //!
 //! Not covered yet (later parts of L2-WP11b): the egress relay channel (a named pipe, ADR decision
-//! 3; until then the agent has no network at all), git worktree admin folders, the per-command
+//! 3; until then the agent has no network at all), the per-command
 //! runner on Windows (`crate::sandbox` still refuses there), and a measured standard-user account.
 
-use crate::agent_sandbox::AgentSandboxSpec;
+use crate::agent_sandbox::{AgentSandboxSpec, ADMIN_INFO, ADMIN_PROTECTED};
 use crate::sandbox::{SandboxSummary, SCRATCH_LABEL};
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
@@ -294,6 +298,7 @@ pub struct Container {
     sid_bytes: Vec<u8>,
     granted: Vec<Vec<u16>>,
     isolated: Vec<Isolated>,
+    created: Vec<PathBuf>,
 }
 
 // SAFETY: the SID is a heap allocation owned by this value alone (freed once, in Drop) and only
@@ -332,6 +337,7 @@ impl Container {
             sid_bytes,
             granted: Vec::new(),
             isolated: Vec::new(),
+            created: Vec::new(),
         })
     }
 
@@ -426,6 +432,16 @@ impl Container {
             acl.as_ptr().cast(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
         )
+    }
+
+    /// Creates the empty file `path` for the session (it must not exist); removed at the end.
+    fn stand_in(&mut self, path: &Path) -> io::Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        self.created.push(path.to_path_buf());
+        Ok(())
     }
 
     /// Removes every explicit ACE naming the container SID from `p`.
@@ -531,6 +547,9 @@ impl Drop for Container {
         // Later isolations of one object saw the earlier ones' result: undo in reverse.
         for i in self.isolated.iter().rev() {
             let _ = Container::restore(i);
+        }
+        for f in &self.created {
+            let _ = std::fs::remove_file(f);
         }
         // SAFETY: `name` is NUL-terminated; `sid` came from CreateAppContainerProfile and is freed
         // exactly once here.
@@ -1126,12 +1145,6 @@ pub fn spawn_agent(
             "refused: the egress relay has no channel into the Windows sandbox yet".to_string(),
         );
     }
-    if spec.git.is_some() {
-        return Err(
-            "refused: a git worktree's admin-folder protections are not built on Windows yet"
-                .to_string(),
-        );
-    }
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
     }
@@ -1147,6 +1160,11 @@ pub fn spawn_agent(
         .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     let apply = |c: &mut Container| -> io::Result<()> {
         let writes = spec.write_roots();
+        // The shared git folder first: read only, and the admin folder inside it then gets its
+        // own write grant on top.
+        if let Some(g) = &spec.git {
+            c.grant(&g.common_dir, READ_MASK)?;
+        }
         for w in &writes {
             c.grant(w, WRITE_MASK)?;
         }
@@ -1157,6 +1175,33 @@ pub fn spawn_agent(
         let git = spec.worktree.join(".git");
         if std::fs::symlink_metadata(&git).is_ok() {
             c.isolate(&git, true)?;
+        }
+        if let Some(g) = &spec.git {
+            for name in ADMIN_PROTECTED {
+                let f = g.admin_dir.join(name);
+                if std::fs::symlink_metadata(&f).is_err() && *name == "config.worktree" {
+                    // Missing: an empty read-only stand-in, so the agent cannot create one
+                    // (removed again when the session ends; an empty file sets nothing).
+                    c.stand_in(&f)?;
+                }
+                if std::fs::symlink_metadata(&f).is_ok() {
+                    c.isolate(&f, true)?;
+                }
+            }
+            // `validate` refused a linked `info`; a real one is read only. A missing one stays
+            // missing: the admin folder's write grant could create it, as on Linux's tmpfs.
+            let info = g.admin_dir.join(ADMIN_INFO);
+            if info.is_dir() {
+                c.isolate(&info, true)?;
+            }
+        }
+        // Hooks folders of repositories in the other writable folders, read only (the
+        // worktree's `.git` is read only as a whole above). Only a real folder; never a link.
+        for w in writes.iter().filter(|w| **w != spec.worktree) {
+            let hooks = w.join(".git").join("hooks");
+            if std::fs::symlink_metadata(&hooks).is_ok_and(|m| m.is_dir()) {
+                c.isolate(&hooks, true)?;
+            }
         }
         for f in env_files(&spec.worktree) {
             c.isolate(&f, false)?;
