@@ -45,12 +45,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Pipe instances (so connections) at once: the relay's own tunnel bound. More opens fail inside
+/// the sandbox with ERROR_PIPE_BUSY instead of costing Core a thread each.
+const MAX_INSTANCES: u32 = crate::MAX_RELAYS as u32;
 /// What a client of the bridge pipe may do: read, and write data. Nothing else, in particular not
 /// `FILE_CREATE_PIPE_INSTANCE`.
 pub const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
@@ -220,6 +223,7 @@ fn splice(p: Overlapped, t: TcpStream) {
 pub struct PipeBridge {
     path: String,
     stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
 }
 
 fn instance(path: &str, sddl: &str, first: bool) -> io::Result<Overlapped> {
@@ -253,7 +257,7 @@ fn instance(path: &str, sddl: &str, first: bool) -> io::Result<Overlapped> {
             w.as_ptr(),
             mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            MAX_INSTANCES,
             BUF,
             BUF,
             0,
@@ -301,6 +305,8 @@ impl PipeBridge {
         let mut next = Some(instance(&path, &sddl, true)?);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let running = Arc::new(AtomicBool::new(true));
+        let alive = running.clone();
         let p = path.clone();
         std::thread::Builder::new()
             .name("citrate-egress-pipe".into())
@@ -332,8 +338,20 @@ impl PipeBridge {
                             }
                         });
                 }
+                alive.store(false, Ordering::SeqCst);
             })?;
-        Ok(PipeBridge { path, stop })
+        Ok(PipeBridge {
+            path,
+            stop,
+            running,
+        })
+    }
+
+    /// Whether the bridge still accepts connections. It stops when it is dropped, or when Windows
+    /// refuses a new pipe instance; then the agent has no route out (never an open one), and the
+    /// caller should report the session's egress as down.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 
     /// The pipe the sandbox's forwarder opens.

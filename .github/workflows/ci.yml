@@ -159,6 +159,57 @@ jobs:
           CARGO_INCREMENTAL: 0
           CITRATE_REQUIRE_APPCONTAINER: "1"
         run: cargo test -p citrate-agent-egress --test sandbox_windows --locked -- --test-threads=1 --nocapture
+      # The member is a standard user, not the runner's elevated administrator: run the same suite
+      # as a fresh local account in the Users group only, with its own profile (the files the
+      # suite plants in USERPROFILE, LOCALAPPDATA and APPDATA are that account's).
+      - name: Same suite as a standard (non-administrator) user
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_APPCONTAINER: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $built = cargo test -p citrate-agent-shell --test agent_sandbox_windows --locked --no-run 2>&1 | Out-String
+          $m = [regex]::Match($built, '\(([^()]*agent_sandbox_windows-[0-9a-f]+\.exe)\)')
+          if (-not $m.Success) { throw "no test binary in: $built" }
+          $exe = (Resolve-Path $m.Groups[1].Value).Path
+          $user = 'citratewsb'
+          $pw = 'Wsb-' + [guid]::NewGuid().ToString('N') + '-a1!'
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Users' -Member $user
+          if (Get-LocalGroupMember -Group 'Administrators' | Where-Object { $_.Name -like "*\$user" }) { throw "$user must not be an administrator" }
+          $run = Join-Path $env:RUNNER_TEMP 'wsb-standard'
+          New-Item -ItemType Directory -Force $run | Out-Null
+          Copy-Item $exe (Join-Path $run 'suite.exe')
+          icacls $run /grant "${user}:(OI)(CI)M" | Out-Null
+          # A new logon reads the machine environment, not this step's.
+          [Environment]::SetEnvironmentVariable('CITRATE_REQUIRE_APPCONTAINER', '1', 'Machine')
+          $cred = New-Object System.Management.Automation.PSCredential($user, $secure)
+          # Load (create) the account's profile once, then give the suite that profile's folders:
+          # Start-Process passes this step's environment, not the account's.
+          Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c','exit 0' `
+            -Credential $cred -LoadUserProfile -WorkingDirectory $run -Wait
+          $sid = (Get-LocalUser -Name $user).SID.Value
+          $prof = (Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid }).LocalPath
+          if (-not $prof) { throw "no profile for $user" }
+          foreach ($d in 'AppData\Local\Temp', 'AppData\Roaming') { New-Item -ItemType Directory -Force (Join-Path $prof $d) | Out-Null }
+          $env:USERPROFILE = $prof
+          $env:LOCALAPPDATA = Join-Path $prof 'AppData\Local'
+          $env:APPDATA = Join-Path $prof 'AppData\Roaming'
+          $env:TEMP = Join-Path $prof 'AppData\Local\Temp'
+          $env:TMP = $env:TEMP
+          $env:HOMEPATH = $prof.Substring(2)
+          Write-Output "running the suite as $user with profile $prof"
+          $p = Start-Process -FilePath (Join-Path $run 'suite.exe') -ArgumentList '--test-threads=1','--nocapture' `
+            -Credential $cred -LoadUserProfile -WorkingDirectory $run -Wait -PassThru `
+            -RedirectStandardOutput (Join-Path $run 'out.txt') -RedirectStandardError (Join-Path $run 'err.txt')
+          Get-Content (Join-Path $run 'out.txt')
+          Get-Content (Join-Path $run 'err.txt')
+          $all = (Get-Content (Join-Path $run 'out.txt') -Raw) + (Get-Content (Join-Path $run 'err.txt') -Raw)
+          if ($all -match 'skipping:') { throw "a case was skipped as $user" }
+          if ((Get-Content (Join-Path $run 'out.txt') -Raw) -notmatch 'test result: ok\. ([0-9]+) passed; 0 failed') { throw "the suite did not pass as $user" }
+          if ($p.ExitCode -ne 0) { throw "suite exit $($p.ExitCode) as $user" }
 
   # L2-WP09: the OS sandbox suites (agent-shell tests/sandbox.rs and tests/agent_sandbox.rs) run
   # real programs inside the sandbox, so they need the real backend: Seatbelt on macOS and
