@@ -53,6 +53,41 @@ pub struct CapsuleSource {
     pub specs: BTreeMap<String, Vec<u8>>,
 }
 
+impl CapsuleSource {
+    /// The source files of one in-tree capsule directory, laid out as `capsules/<name>/`:
+    /// `manifest.toml` and `capsule.wasm` (required), `wit/world.wit`, `procedure.md`,
+    /// `gherkin/*` and `specs/*` (optional). The layout `cit-capsule-pack` reads.
+    pub fn from_dir(dir: &std::path::Path) -> Result<Self, AgentError> {
+        let read = |rel: &str| {
+            std::fs::read(dir.join(rel))
+                .map_err(|e| AgentError::Capsule(format!("read {rel}: {}", e.kind())))
+        };
+        let manifest_toml = String::from_utf8(read("manifest.toml")?)
+            .map_err(|_| AgentError::Capsule("manifest.toml is not UTF-8".to_string()))?;
+        let files = |sub: &str| -> Result<BTreeMap<String, Vec<u8>>, AgentError> {
+            let mut out = BTreeMap::new();
+            if let Ok(entries) = std::fs::read_dir(dir.join(sub)) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if e.path().is_file() {
+                        let rel = format!("{sub}/{name}");
+                        out.insert(rel.clone(), read(&rel)?);
+                    }
+                }
+            }
+            Ok(out)
+        };
+        Ok(CapsuleSource {
+            manifest_toml,
+            wit: read("wit/world.wit").unwrap_or_default(),
+            wasm: read("capsule.wasm")?,
+            procedure: read("procedure.md").unwrap_or_default(),
+            gherkin: files("gherkin")?,
+            specs: files("specs")?,
+        })
+    }
+}
+
 /// Pack a capsule into a signed `.cps` archive.
 ///
 /// 1. Compute the canonical content_hash over the body (wit / wasm /
