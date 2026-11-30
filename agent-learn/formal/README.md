@@ -10,7 +10,7 @@ status: active
 | Module | Models | Invariants | WP |
 |---|---|---|---|
 | `LearnRestart.tla` | One skill proposal across sidecar crashes and restarts: the proposals file, the write-ahead decision log, lost saves, log crash recovery, and reconciling the file with the log on open (HUP-S3.4 wiring) | `AtMostOneWrite`, `WriteImpliesRecorded`, `RejectFinal`, `AckedNotLost`, `PersistedIsTrue` (plus `TypeOK`) | HUP-S3.4 wiring |
-| `ContradictionResolve.tla` | Learned memories on one key that disagree: accept (core's ledger marks every side `both`), the member's resolve (keep one, retract another), core applying it from the route answer or a later sync, lost saves, crashes and reconciling with the log (HUP-S3.4, fan-out 5) | `RetractRecorded`, `OneStanding`, `ResolveFinal`, `NoSilentMerge`, `LedgerFalseIsRetracted`, `LedgerTrueIsStanding` (plus `TypeOK`) | HUP-S3.4 |
+| `ContradictionResolve.tla` | Learned memories on one key that disagree: accept (core's ledger marks every side `both`), the member's resolve (keep one, retract another), core applying it from the route answer or a later sync, lost saves, crashes and reconciling with the log (HUP-S3.4, fan-out 5) | `RetractRecorded`, `OneStanding`, `ResolveFinal`, `NoSilentMerge`, `LedgerFalseIsRetracted`, `LedgerTrueIsStanding`, `LedgerTrueIsUncontested`, `ReapplyOnlySettles` (plus `TypeOK`) | HUP-S3.4 |
 | `SkillPersistence.tla` | Proposal, verifiers, member accept or reject, conflicts, the write (which can fail), publish approval, the publish build, and outside edits to the saved file, for independent proposals | `NothingProposedWithoutVerifiers`, `PersistImpliesVerifiedAndAccepted`, `NoSilentMerge`, `RejectRecordedAndFinal`, `PublishImpliesHIC1` (plus `TypeOK`) | HUP-S3.4 |
 
 The planset (03_TLA_SPECS) names two invariants for this module, `PersistImpliesVerifiedAndAccepted`
@@ -146,6 +146,9 @@ Mutation check (each a single edit, then restored):
 | a memory offered again does not count as accepted (finding 3) | `LedgerTrueIsStanding` |
 | core's sync settles a memory without asking whether the sidecar shows it standing | `NoSilentMerge` |
 | core's sync settles a memory that still has contradictions | `NoSilentMerge` |
+| core applies a resolution with a memory other than the kept one (committed: `ContradictionResolve_MutApplyOtherKept.cfg`) | `NoSilentMerge` |
+| core promotes the kept memory while it still contradicts another (committed: `ContradictionResolve_MutPromoteContested.cfg`) | `LedgerTrueIsUncontested` (added 2026-11-30; `NoSilentMerge` alone let it through) |
+| core applies the same resolution twice (`CoreGuard` without `led[d] # "false"`; committed: `ContradictionResolve_MutReapply.cfg`, `EXPECT: pass`) | survives, equivalent: `ReapplyOnlySettles` shows a repeat drops nothing and promotes only as `CoreSettle` would. The conjunct stays as defence in depth; core's `apply_resolution` returns unchanged for a repeat (`hermes_learn_tests.rs`) |
 
 Rust mutants on `Learner::resolve` and the reconcile/conflict changes: dropping the `persisted`
 check, the key check, the decision record, the widened reconcile arm, the `persist_failed`
