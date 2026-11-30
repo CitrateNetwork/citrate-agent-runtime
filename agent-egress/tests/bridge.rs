@@ -54,7 +54,10 @@ fn unix_bridge_carries_bytes_to_the_relay_both_ways() {
     let b = UnixBridge::start(&dir.path().join("egress"), echo()).expect("bridge");
     let mut s = UnixStream::connect(b.socket_path()).expect("connect");
     assert_eq!(round_trip(&mut s, b"CONNECT x:443"), b"CONNECT x:443");
-    assert_eq!(b.socket_path().file_name().and_then(|n| n.to_str()), Some(SOCKET_NAME));
+    assert_eq!(
+        b.socket_path().file_name().and_then(|n| n.to_str()),
+        Some(SOCKET_NAME)
+    );
 }
 
 #[test]
@@ -140,13 +143,29 @@ fn forward_bin_refuses_bad_arguments_without_running_anything() {
     let touched = marker.path().join("ran");
     let prog = format!("touch {}", touched.display());
     for args in [
-        vec!["--port", "0", "--socket", "/nonexistent/s", "--", "/bin/sh", "-c", &prog],
-        vec!["--port", "x", "--socket", "/tmp/s", "--", "/bin/sh", "-c", &prog],
+        vec![
+            "--port",
+            "0",
+            "--socket",
+            "/nonexistent/s",
+            "--",
+            "/bin/sh",
+            "-c",
+            &prog,
+        ],
+        vec![
+            "--port", "x", "--socket", "/tmp/s", "--", "/bin/sh", "-c", &prog,
+        ],
         vec!["--socket", "/tmp/s", "--", "/bin/sh", "-c", &prog],
         vec!["--port", "8080", "--socket", "/tmp/s", "/bin/sh"],
-        vec!["--port", "8080", "--socket", "relative", "--", "/bin/sh", "-c", &prog],
+        vec![
+            "--port", "8080", "--socket", "relative", "--", "/bin/sh", "-c", &prog,
+        ],
     ] {
-        let st = Command::new(forward_bin()).args(&args).status().expect("run");
+        let st = Command::new(forward_bin())
+            .args(&args)
+            .status()
+            .expect("run");
         assert_eq!(st.code(), Some(125), "{args:?}");
     }
     assert!(!Path::new(&touched).exists(), "the program never ran");
