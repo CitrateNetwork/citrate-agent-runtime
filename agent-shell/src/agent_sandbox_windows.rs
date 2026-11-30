@@ -11,12 +11,16 @@
 //!   worktree, the scratch HOME and the harness state folders, and read and execute on the read
 //!   roots. An AppContainer token passes an access check only through an ACE naming its SID,
 //!   `ALL APPLICATION PACKAGES` or a capability it holds, so the member's profile and other folders
-//!   are out of reach unless their ACL grants all packages; the deny roots get an explicit deny ACE
-//!   for the container on top of every grant, so they stay unreadable even inside a read root.
-//! - **Protections inside the worktree**, as deny ACEs for the container SID: the worktree's
-//!   `.git` (pointer file or folder) cannot be written, deleted, renamed or re-permissioned, and the
-//!   `.env*` files at the top of the worktree at launch are neither readable nor writable, except
-//!   `.env.example` and `.env.sample` (the Linux backend's coverage). A git worktree spec
+//!   are out of reach unless their ACL grants all packages.
+//! - **Protected objects** are cut off from those grants, not denied: a deny ACE naming the
+//!   container SID does not stop it (measured on the hosted runners: the container's access check
+//!   only adds up ACEs naming its SID). Each one gets, for the session, a protected DACL holding
+//!   its current ACEs (inherited ones made explicit, same order) less every ACE naming this
+//!   container or all application packages ([`Container::isolate`]); its original ACEs and
+//!   inheritance are put back at the end. That covers the deny roots inside a granted root, the
+//!   worktree's `.git` (pointer file or folder: readable, never writable, deletable or renamable),
+//!   and the `.env*` files at the top of the worktree at launch (neither readable nor writable,
+//!   except `.env.example` and `.env.sample`: the Linux backend's coverage). A git worktree spec
 //!   ([`AgentSandboxSpec::git`]) is refused until its admin-folder protections exist here.
 //! - **A Job Object** with `KILL_ON_JOB_CLOSE`, no breakaway, `DIE_ON_UNHANDLED_EXCEPTION`, a bound
 //!   on live processes ([`WindowsLimits`]), an optional bound on committed memory, and the UI
@@ -31,7 +35,9 @@
 //! - **An allowlisted environment** ([`CONTAINER_ENV`] plus the scratch folders plus the caller's
 //!   variables): nothing else of the parent's environment crosses.
 //!
-//! When the agent ends, its grants and deny ACEs are removed again and the profile is deleted.
+//! When the agent ends, its grants are removed, every isolated object's DACL is put back and the
+//! profile is deleted. Windows also gives the container a private profile folder of its own
+//! (its `TEMP` may point there); it is deleted with the profile.
 //!
 //! Not covered yet (later parts of L2-WP11b): the egress relay channel (a named pipe, ADR decision
 //! 3; until then the agent has no network at all), git worktree admin folders, the per-command
@@ -55,7 +61,7 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS, EXPLICIT_ACCESS_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
     GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
     TRUSTEE_W,
 };
@@ -63,16 +69,16 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, AddAce, EqualSid, FreeSid, GetAce, GetAclInformation, GetTokenInformation,
-    InitializeAcl, TokenAppContainerSid, TokenIsAppContainer, ACE_HEADER, ACL, ACL_REVISION,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+    AclSizeInformation, AddAce, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenAppContainerSid,
+    TokenIsAppContainer, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SE_DACL_PROTECTED,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
-    WRITE_OWNER,
+    DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
@@ -137,15 +143,6 @@ pub const CONTAINER_ENV: &[&str] = &[
 const WRITE_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
 /// Read and execute in a read root.
 const READ_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-/// Every change to a protected object: its contents, attributes, permissions, name or existence.
-const NO_CHANGE_MASK: u32 = FILE_WRITE_DATA
-    | FILE_APPEND_DATA
-    | FILE_WRITE_ATTRIBUTES
-    | FILE_WRITE_EA
-    | DELETE
-    | WRITE_DAC
-    | WRITE_OWNER;
-
 /// Bounds on the session's whole process tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsLimits {
@@ -194,12 +191,100 @@ pub fn plain_path(p: &Path) -> PathBuf {
 // The per-session AppContainer and its ACEs
 // ------------------------------------------------------------------------------------------
 
-/// A per-session AppContainer profile with no capabilities, and every ACE added for it. Dropping
-/// it removes those ACEs and deletes the profile.
+/// The well-known `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) and `ALL RESTRICTED APPLICATION
+/// PACKAGES` (`S-1-15-2-2`) SIDs, as bytes: an ACE naming either admits every AppContainer.
+const ALL_PACKAGES: [[u8; 16]; 2] = [
+    [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0],
+    [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0],
+];
+/// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`.
+const OI_CI: u8 = 3;
+
+/// One ACE as bytes, and the SID inside it for the allowed and denied types (header, mask, SID).
+fn ace_sid(ace: &[u8]) -> Option<&[u8]> {
+    let t = u32::from(*ace.first()?);
+    let typed = t == ACCESS_ALLOWED_ACE_TYPE || t == ACCESS_DENIED_ACE_TYPE;
+    (typed && ace.len() > 8).then(|| &ace[8..])
+}
+
+/// The ACEs of `dacl` (none for a null DACL), each as its bytes.
+fn aces(dacl: *const ACL) -> io::Result<Vec<Vec<u8>>> {
+    if dacl.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut size = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `dacl` is a valid ACL; `size` is a correctly sized output buffer.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    for i in 0..size.AceCount {
+        let mut ace: *mut c_void = null_mut();
+        // SAFETY: `i` is below the ACE count of a valid ACL.
+        if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: GetAce returned a pointer to a whole ACE inside `dacl`; its header gives the size.
+        let bytes = unsafe {
+            let h = *(ace as *const ACE_HEADER);
+            std::slice::from_raw_parts(ace as *const u8, usize::from(h.AceSize))
+        };
+        out.push(bytes.to_vec());
+    }
+    Ok(out)
+}
+
+/// An ACL holding `list` in order (an 8-byte aligned buffer).
+fn build_acl(list: &[Vec<u8>]) -> io::Result<Vec<u64>> {
+    let total = size_of::<ACL>() + list.iter().map(Vec::len).sum::<usize>();
+    let total = total.div_ceil(4) * 4;
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let acl: *mut ACL = buf.as_mut_ptr().cast();
+    // SAFETY: `buf` is 8-byte aligned and at least `total` bytes.
+    if unsafe { InitializeAcl(acl, total as u32, ACL_REVISION) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for a in list {
+        // SAFETY: `a` is a whole ACE; the ACL has room for every one of them.
+        if unsafe {
+            AddAce(
+                acl,
+                ACL_REVISION,
+                u32::MAX,
+                a.as_ptr().cast(),
+                a.len() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(buf)
+}
+
+/// An object whose DACL was replaced for the session, and what to put back.
+struct Isolated {
+    path: Vec<u16>,
+    was_protected: bool,
+    explicit: Vec<Vec<u8>>,
+}
+
+/// A per-session AppContainer profile with no capabilities, and every ACL change made for it.
+/// Dropping it puts every changed DACL back and deletes the profile.
 pub struct Container {
     name: Vec<u16>,
     sid: PSID,
-    touched: Vec<Vec<u16>>,
+    sid_bytes: Vec<u8>,
+    granted: Vec<Vec<u16>>,
+    isolated: Vec<Isolated>,
 }
 
 impl Container {
@@ -224,18 +309,24 @@ impl Container {
                 hr as u32
             )));
         }
+        // SAFETY: `sid` is a valid SID of GetLengthSid bytes.
+        let sid_bytes = unsafe {
+            std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec()
+        };
         Ok(Container {
             name: w,
             sid,
-            touched: Vec::new(),
+            sid_bytes,
+            granted: Vec::new(),
+            isolated: Vec::new(),
         })
     }
 
-    /// Adds one explicit ACE for the container SID on `path`, inherited inside a folder.
-    fn ace(&mut self, path: &Path, mask: u32, deny: bool) -> io::Result<()> {
+    /// Adds one explicit allow ACE for the container SID on `path`, inherited inside a folder.
+    fn grant(&mut self, path: &Path, mask: u32) -> io::Result<()> {
         let p = wide(plain_path(path).as_os_str());
         // Recorded first, so a partial failure is still cleaned up.
-        self.touched.push(p.clone());
+        self.granted.push(p.clone());
         let inherit = if path.is_dir() {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT
         } else {
@@ -243,7 +334,7 @@ impl Container {
         };
         let entry = EXPLICIT_ACCESS_W {
             grfAccessPermissions: mask,
-            grfAccessMode: if deny { DENY_ACCESS } else { GRANT_ACCESS },
+            grfAccessMode: GRANT_ACCESS,
             grfInheritance: inherit,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: null_mut(),
@@ -262,77 +353,103 @@ impl Container {
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
-        let r = write_dacl(&p, new_dacl);
+        let r = write_dacl(&p, new_dacl, DACL_SECURITY_INFORMATION);
         // SAFETY: `new_dacl` was allocated by SetEntriesInAclW.
         unsafe { LocalFree(new_dacl.cast()) };
         r
     }
 
+    fn names_container(&self, sid: &[u8]) -> bool {
+        sid == self.sid_bytes.as_slice() || ALL_PACKAGES.iter().any(|a| sid == a.as_slice())
+    }
+
+    /// Cuts `path` off from every grant the container could reach it through. A deny ACE does
+    /// not stop an AppContainer (measured: its access check only adds up the ACEs naming its
+    /// SID), so instead the object gets a protected DACL: every ACE it has now, inherited ones
+    /// made explicit and in the same order, except those naming this container or all
+    /// application packages. With `read`, the container may still read (and run) it. Children of
+    /// a folder inherit the result.
+    fn isolate(&mut self, path: &Path, read: bool) -> io::Result<()> {
+        let p = wide(plain_path(path).as_os_str());
+        let (dacl, sd) = read_dacl(&p)?;
+        let mut control = 0u16;
+        let mut rev = 0u32;
+        // SAFETY: `sd` is a valid descriptor; both outputs are valid.
+        let ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) };
+        let list = if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            aces(dacl)
+        };
+        // SAFETY: `sd` came from GetNamedSecurityInfoW; `dacl` pointed into it.
+        unsafe { LocalFree(sd) };
+        let list = list?;
+        let inherited = |a: &Vec<u8>| u32::from(a[1]) & INHERITED_ACE != 0;
+        self.isolated.push(Isolated {
+            path: p.clone(),
+            was_protected: control & SE_DACL_PROTECTED != 0,
+            explicit: list.iter().filter(|a| !inherited(a)).cloned().collect(),
+        });
+        let mut kept: Vec<Vec<u8>> = list
+            .into_iter()
+            .filter(|a| !ace_sid(a).is_some_and(|s| self.names_container(s)))
+            .map(|mut a| {
+                a[1] &= !(INHERITED_ACE as u8);
+                a
+            })
+            .collect();
+        if read {
+            let flags = if path.is_dir() { OI_CI } else { 0 };
+            let size = 8 + self.sid_bytes.len();
+            let mut a = vec![ACCESS_ALLOWED_ACE_TYPE as u8, flags];
+            a.extend((size as u16).to_le_bytes());
+            a.extend(READ_MASK.to_le_bytes());
+            a.extend(&self.sid_bytes);
+            kept.push(a);
+        }
+        let acl = build_acl(&kept)?;
+        write_dacl(
+            &p,
+            acl.as_ptr().cast(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        )
+    }
+
     /// Removes every explicit ACE naming the container SID from `p`.
     fn revoke(&self, p: &[u16]) -> io::Result<()> {
         let (dacl, sd) = read_dacl(p)?;
-        let r = self.revoke_in(p, dacl);
+        let list = aces(dacl);
         // SAFETY: `sd` came from GetNamedSecurityInfoW; `dacl` pointed into it.
         unsafe { LocalFree(sd) };
-        r
+        let list = list?;
+        let n = list.len();
+        let kept: Vec<Vec<u8>> = list
+            .into_iter()
+            .filter(|a| {
+                let inherited = u32::from(a[1]) & INHERITED_ACE != 0;
+                inherited || ace_sid(a) != Some(self.sid_bytes.as_slice())
+            })
+            .collect();
+        if kept.len() == n {
+            return Ok(());
+        }
+        let acl = build_acl(&kept)?;
+        write_dacl(p, acl.as_ptr().cast(), DACL_SECURITY_INFORMATION)
     }
 
-    fn revoke_in(&self, p: &[u16], dacl: *mut ACL) -> io::Result<()> {
-        {
-            if dacl.is_null() {
-                return Ok(());
-            }
-            let mut size = ACL_SIZE_INFORMATION::default();
-            // SAFETY: `dacl` is a valid ACL; `size` is a correctly sized output buffer.
-            if unsafe {
-                GetAclInformation(
-                    dacl,
-                    (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
-                    size_of::<ACL_SIZE_INFORMATION>() as u32,
-                    AclSizeInformation,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let total = size.AclBytesInUse.max(size_of::<ACL>() as u32);
-            let mut buf = vec![0u64; (total as usize).div_ceil(8)];
-            let new_acl: *mut ACL = buf.as_mut_ptr().cast();
-            // SAFETY: `buf` is 8-byte aligned and at least `total` bytes.
-            if unsafe { InitializeAcl(new_acl, total, ACL_REVISION) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut removed = false;
-            for i in 0..size.AceCount {
-                let mut ace: *mut c_void = null_mut();
-                // SAFETY: `i` is below the ACE count of a valid ACL.
-                if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: GetAce returned a pointer to an ACE inside `dacl`.
-                let h = unsafe { *(ace as *const ACE_HEADER) };
-                let typed = u32::from(h.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                    || u32::from(h.AceType) == ACCESS_DENIED_ACE_TYPE;
-                let explicit = u32::from(h.AceFlags) & INHERITED_ACE == 0;
-                // Allowed and denied ACEs share one layout: header, mask, then the SID.
-                let ace_sid = (ace as usize + size_of::<ACE_HEADER>() + 4) as PSID;
-                // SAFETY: for these two ACE types the SID starts at that offset.
-                if typed && explicit && unsafe { EqualSid(ace_sid, self.sid) } != 0 {
-                    removed = true;
-                    continue;
-                }
-                // SAFETY: `ace` is a valid ACE of `h.AceSize` bytes; `new_acl` has room for it.
-                if unsafe { AddAce(new_acl, ACL_REVISION, u32::MAX, ace, u32::from(h.AceSize)) }
-                    == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            if removed {
-                write_dacl(p, new_acl)?;
-            }
-            Ok(())
-        }
+    /// Puts an isolated object's own ACEs and inheritance back as they were.
+    fn restore(i: &Isolated) -> io::Result<()> {
+        let acl = build_acl(&i.explicit)?;
+        let protection = if i.was_protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        write_dacl(
+            &i.path,
+            acl.as_ptr().cast(),
+            DACL_SECURITY_INFORMATION | protection,
+        )
     }
 
     fn token_matches(&self, process: HANDLE) -> io::Result<bool> {
@@ -392,11 +509,15 @@ impl Container {
 impl Drop for Container {
     fn drop(&mut self) {
         let mut seen: Vec<&Vec<u16>> = Vec::new();
-        for p in &self.touched {
+        for p in &self.granted {
             if !seen.contains(&p) {
                 seen.push(p);
                 let _ = self.revoke(p);
             }
+        }
+        // Later isolations of one object saw the earlier ones' result: undo in reverse.
+        for i in self.isolated.iter().rev() {
+            let _ = Container::restore(i);
         }
         // SAFETY: `name` is NUL-terminated; `sid` came from CreateAppContainerProfile and is freed
         // exactly once here.
@@ -429,13 +550,13 @@ fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
     Ok((dacl, sd))
 }
 
-fn write_dacl(p: &[u16], dacl: *const ACL) -> io::Result<()> {
+fn write_dacl(p: &[u16], dacl: *const ACL, info: u32) -> io::Result<()> {
     // SAFETY: `p` is NUL-terminated; `dacl` is a valid ACL.
     let rc = unsafe {
         SetNamedSecurityInfoW(
             p.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            info,
             null_mut(),
             null_mut(),
             dacl,
@@ -1005,21 +1126,33 @@ pub fn spawn_agent(
     let mut c = Container::create(&profile_name(session))
         .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     let apply = |c: &mut Container| -> io::Result<()> {
-        for w in spec.write_roots() {
-            c.ace(&w, WRITE_MASK, false)?;
+        let writes = spec.write_roots();
+        for w in &writes {
+            c.grant(w, WRITE_MASK)?;
         }
         for r in &spec.read_roots {
-            c.ace(r, READ_MASK, false)?;
+            c.grant(r, READ_MASK)?;
         }
+        // Protections go after the grants, so the grants they cut off are already in place.
         let git = spec.worktree.join(".git");
         if std::fs::symlink_metadata(&git).is_ok() {
-            c.ace(&git, NO_CHANGE_MASK, true)?;
+            c.isolate(&git, true)?;
         }
         for f in env_files(&spec.worktree) {
-            c.ace(&f, FILE_ALL_ACCESS, true)?;
+            c.isolate(&f, false)?;
         }
-        for d in spec.deny_roots.iter().filter(|d| d.exists()) {
-            c.ace(d, FILE_ALL_ACCESS, true)?;
+        let reachable = |d: &Path| {
+            writes
+                .iter()
+                .chain(&spec.read_roots)
+                .any(|r| d.starts_with(r))
+        };
+        for d in spec
+            .deny_roots
+            .iter()
+            .filter(|d| d.exists() && reachable(d))
+        {
+            c.isolate(d, false)?;
         }
         Ok(())
     };
@@ -1114,6 +1247,7 @@ mod tests {
 
     #[test]
     fn masks_never_let_the_agent_change_permissions() {
+        use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
         for m in [WRITE_MASK, READ_MASK] {
             assert_eq!(m & (WRITE_DAC | WRITE_OWNER), 0);
         }

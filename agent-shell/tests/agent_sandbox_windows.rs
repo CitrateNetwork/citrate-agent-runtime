@@ -496,3 +496,92 @@ fn measure_loopback_inside_the_container() {
     let got = run(&s.spec, "self-loopback");
     eprintln!("MEASURE self-loopback inside one AppContainer: {got}");
 }
+
+/// The DACL of `p` (with its protection flag) as SDDL.
+fn sddl(p: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let w: Vec<u16> = wsb::plain_path(p)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `w` is NUL-terminated; `sd` is freed below.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(rc, 0, "read the DACL of {}", p.display());
+    let mut out: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: `sd` is valid; `out` is LocalAlloc'd and freed below.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut out,
+            &mut len,
+        )
+    };
+    assert_ne!(ok, 0);
+    // SAFETY: `out` holds `len` UTF-16 units including the NUL.
+    let s = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(out, len as usize)) };
+    // SAFETY: both were allocated by the calls above.
+    unsafe {
+        LocalFree(out.cast());
+        LocalFree(sd);
+    }
+    s.trim_end_matches('\0').to_string()
+}
+
+#[test]
+fn the_session_leaves_every_permission_as_it_found_it() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    std::fs::write(s.base.join("wt\\.env"), "TOKEN=x").expect("w");
+    std::fs::write(s.base.join("wt\\.git"), "gitdir: C:\\elsewhere\n").expect("w");
+    std::fs::create_dir(s.base.join("wt\\vault")).expect("mkdir");
+    std::fs::write(s.base.join("wt\\vault\\key.txt"), "k").expect("w");
+    let mut spec = s.spec.clone();
+    spec.deny_roots = vec![s.base.join("wt\\vault")];
+    let watched = [
+        "wt",
+        "wt\\.env",
+        "wt\\.git",
+        "wt\\vault",
+        "wt\\vault\\key.txt",
+        "home",
+        "bin",
+        "bin\\probe.exe",
+    ];
+    let before: Vec<String> = watched.iter().map(|r| sddl(&s.base.join(r))).collect();
+    assert_eq!(
+        run(&spec, &format!("read|{}", s.p("wt\\vault\\key.txt"))),
+        ACCESS_DENIED
+    );
+    let after: Vec<String> = watched.iter().map(|r| sddl(&s.base.join(r))).collect();
+    for ((r, b), a) in watched.iter().zip(&before).zip(&after) {
+        assert_eq!(b, a, "the DACL of {r} is back as it was");
+        assert!(
+            !a.contains("S-1-15-2-") || b.contains("S-1-15-2-"),
+            "{r}: {a}"
+        );
+    }
+}
