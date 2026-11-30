@@ -648,7 +648,11 @@ fn with_bridge(fx: &Fx) -> (AgentSandboxSpec, std::os::unix::net::UnixListener) 
 fn bwrap_binds_the_bridge_and_runs_the_agent_under_the_forwarder() {
     let fx = Fx::new();
     let (s, _l) = with_bridge(&fx);
-    let a = strs(&agent_bwrap_command(&s, Path::new("/bin/sh"), &["-c".into(), "true".into()]));
+    let a = strs(&agent_bwrap_command(
+        &s,
+        Path::new("/bin/sh"),
+        &["-c".into(), "true".into()],
+    ));
     let has = |w: &[&str]| a.windows(w.len()).any(|x| x == w);
     let fwd = fx.p("tools/bin/forward").display().to_string();
     let sock = fx.p("egress.sock").display().to_string();
@@ -661,8 +665,15 @@ fn bwrap_binds_the_bridge_and_runs_the_agent_under_the_forwarder() {
     assert_eq!(
         tail,
         [
-            EGRESS_FORWARD_IN, "--port", "47811", "--socket", EGRESS_SOCKET_IN, "--", "/bin/sh",
-            "-c", "true"
+            EGRESS_FORWARD_IN,
+            "--port",
+            "47811",
+            "--socket",
+            EGRESS_SOCKET_IN,
+            "--",
+            "/bin/sh",
+            "-c",
+            "true"
         ]
     );
     // Network stays unshared: the bridge is the only way out.

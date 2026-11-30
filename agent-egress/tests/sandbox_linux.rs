@@ -25,7 +25,10 @@ fn backend() -> Option<Backend> {
         })
         .unwrap_or(false);
     if root {
-        assert!(!required, "CITRATE_REQUIRE_BWRAP=1 but the test runs as root");
+        assert!(
+            !required,
+            "CITRATE_REQUIRE_BWRAP=1 but the test runs as root"
+        );
         eprintln!("skipping: runs as root, where the agent sandbox refuses");
         return None;
     }
@@ -33,7 +36,10 @@ fn backend() -> Option<Backend> {
         Ok(b @ Backend::Bwrap { .. }) => Some(b),
         Ok(_) => None,
         Err(why) => {
-            assert!(!required, "CITRATE_REQUIRE_BWRAP=1 but bwrap is unusable: {why}");
+            assert!(
+                !required,
+                "CITRATE_REQUIRE_BWRAP=1 but bwrap is unusable: {why}"
+            );
             eprintln!("skipping: {why}");
             None
         }
@@ -96,7 +102,9 @@ fn sandbox_cannot_reach_any_other_port() {
             &["-c".into(), script.into()],
         )
         .expect("agent command");
-        c.env_clear().env("PATH", "/usr/bin:/bin").envs(spec.base_env());
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(spec.base_env());
         let out = c.output().expect("spawn");
         (
             out.status.success(),
@@ -106,7 +114,10 @@ fn sandbox_cannot_reach_any_other_port() {
     let (ok, out) = run(&format!(
         "exec 3<>/dev/tcp/127.0.0.1/{port} && printf ping >&3 && head -c 4 <&3"
     ));
-    assert!(ok && out == "pong", "the relay is reachable through the bridge: {out:?}");
+    assert!(
+        ok && out == "pong",
+        "the relay is reachable through the bridge: {out:?}"
+    );
     for target in [format!("127.0.0.1/{op}"), "1.1.1.1/443".to_string()] {
         let (ok, _) = run(&format!("timeout 5 bash -c 'exec 3<>/dev/tcp/{target}'"));
         assert!(!ok, "refused: {target}");
