@@ -69,7 +69,7 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, AddAce, EqualSid, FreeSid, GetAce, GetAclInformation, GetLengthSid,
+    AclSizeInformation, AddAce, EqualSid, FreeSid, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenAppContainerSid,
     TokenIsAppContainer, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
     DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -225,26 +225,28 @@ fn aces(dacl: *const ACL) -> io::Result<Vec<Vec<u8>>> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `dacl` is a valid, non-null ACL whose first `AclBytesInUse` bytes are its header
+    // and ACEs (GetAclInformation above).
+    let raw = unsafe { std::slice::from_raw_parts(dacl as *const u8, size.AclBytesInUse as usize) };
+    parse_aces(raw, size.AceCount)
+}
+
+/// The ACEs of an ACL given as its bytes in use (an 8-byte header, then each ACE, whose size is
+/// in its header). Refuses anything that does not fit.
+fn parse_aces(raw: &[u8], count: u32) -> io::Result<Vec<Vec<u8>>> {
+    let bad = || io::Error::other("an ACL whose ACEs do not fit it");
     let mut out = Vec::new();
-    for i in 0..size.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: `i` is below the ACE count of a valid ACL.
-        if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
+    let mut off = size_of::<ACL>();
+    for _ in 0..count {
+        let head = raw
+            .get(off..off + size_of::<ACE_HEADER>())
+            .ok_or_else(bad)?;
+        let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
+        if len < size_of::<ACE_HEADER>() {
+            return Err(bad());
         }
-        if ace.is_null() {
-            return Err(io::Error::other("GetAce returned no ACE"));
-        }
-        // SAFETY: GetAce succeeded and returned a non-null pointer to an ACE inside `dacl`, which
-        // starts with its header.
-        let h = unsafe { std::ptr::read_unaligned(ace as *const ACE_HEADER) };
-        let len = usize::from(h.AceSize);
-        if len < size_of::<ACE_HEADER>() || len > size.AclBytesInUse as usize {
-            return Err(io::Error::other("an ACE with an impossible size"));
-        }
-        // SAFETY: the header says the ACE is `len` bytes, all inside the ACL (checked above).
-        let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, len) };
-        out.push(bytes.to_vec());
+        out.push(raw.get(off..off + len).ok_or_else(bad)?.to_vec());
+        off += len;
     }
     Ok(out)
 }
@@ -277,6 +279,37 @@ fn build_acl(list: &[Vec<u8>]) -> io::Result<Vec<u64>> {
     Ok(buf)
 }
 
+/// ACE types that grant access and carry a SID somewhere this code does not parse
+/// (`ACCESS_ALLOWED_OBJECT`, `ACCESS_ALLOWED_CALLBACK`, `ACCESS_ALLOWED_CALLBACK_OBJECT`).
+const UNPARSED_ALLOW_TYPES: [u8; 3] = [5, 9, 11];
+
+/// The ACEs an isolated object keeps: every one, inherited ones made explicit and in the same
+/// order, except those whose SID `names` matches. Fails closed on an allow ACE whose SID this
+/// code cannot read, since it might name the container.
+fn cut_off(list: Vec<Vec<u8>>, names: impl Fn(&[u8]) -> bool) -> io::Result<Vec<Vec<u8>>> {
+    if list.iter().any(|a| UNPARSED_ALLOW_TYPES.contains(&a[0])) {
+        return Err(io::Error::other(
+            "the object's ACL holds an allow entry of a kind the sandbox cannot check",
+        ));
+    }
+    Ok(list
+        .into_iter()
+        .filter(|a| !ace_sid(a).is_some_and(&names))
+        .map(|mut a| {
+            a[1] &= !(INHERITED_ACE as u8);
+            a
+        })
+        .collect())
+}
+
+/// `path` itself (not what it points to) is a symbolic link, a junction or another reparse point.
+fn is_reparse_point(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let m = std::fs::symlink_metadata(path)?;
+    Ok(m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
 /// An object whose DACL was replaced for the session, and what to put back.
 struct Isolated {
     path: Vec<u16>,
@@ -293,6 +326,10 @@ pub struct Container {
     granted: Vec<Vec<u16>>,
     isolated: Vec<Isolated>,
 }
+
+// SAFETY: the SID is a heap allocation owned by this value alone (freed once, in Drop) and only
+// read after creation; the rest is plain data. Moving it to another thread is sound.
+unsafe impl Send for Container {}
 
 impl Container {
     /// A new profile `name` (at most 64 characters). One left behind under the same name is never
@@ -397,6 +434,14 @@ impl Container {
     /// application packages. With `read`, the container may still read (and run) it. Children of
     /// a folder inherit the result.
     fn isolate(&mut self, path: &Path, read: bool) -> io::Result<()> {
+        // The DACL calls below resolve links, so a link here would hand the target's access to
+        // the container: refuse links and every other reparse point.
+        if is_reparse_point(path)? {
+            return Err(io::Error::other(format!(
+                "{} is a link or reparse point; it cannot be protected",
+                path.display()
+            )));
+        }
         let p = wide(plain_path(path).as_os_str());
         let (dacl, sd) = read_dacl(&p)?;
         let mut control = 0u16;
@@ -417,14 +462,7 @@ impl Container {
             was_protected: control & SE_DACL_PROTECTED != 0,
             explicit: list.iter().filter(|a| !inherited(a)).cloned().collect(),
         });
-        let mut kept: Vec<Vec<u8>> = list
-            .into_iter()
-            .filter(|a| !ace_sid(a).is_some_and(|s| self.names_container(s)))
-            .map(|mut a| {
-                a[1] &= !(INHERITED_ACE as u8);
-                a
-            })
-            .collect();
+        let mut kept = cut_off(list, |s| self.names_container(s))?;
         if read {
             let flags = if path.is_dir() { OI_CI } else { 0 };
             let size = 8 + self.sid_bytes.len();
@@ -556,9 +594,10 @@ impl Drop for Container {
 }
 
 fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: `p` is NUL-terminated; `dacl` points into `sd`, which the caller frees.
+    let mut dacl = std::mem::MaybeUninit::<*mut ACL>::uninit();
+    let mut sd = std::mem::MaybeUninit::<PSECURITY_DESCRIPTOR>::uninit();
+    // SAFETY: `p` is NUL-terminated; on success both outputs are written (`dacl` points into
+    // `sd`, which the caller frees).
     let rc = unsafe {
         GetNamedSecurityInfoW(
             p.as_ptr(),
@@ -566,15 +605,16 @@ fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
             DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
-            &mut dacl,
+            dacl.as_mut_ptr(),
             null_mut(),
-            &mut sd,
+            sd.as_mut_ptr(),
         )
     };
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
-    Ok((dacl, sd))
+    // SAFETY: the call succeeded, so it wrote both.
+    Ok(unsafe { (dacl.assume_init(), sd.assume_init()) })
 }
 
 fn write_dacl(p: &[u16], dacl: *const ACL, info: u32) -> io::Result<()> {
@@ -1161,7 +1201,7 @@ pub fn spawn_agent_in(
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
     spec.validate()?;
-    if spec.egress_port.is_some() {
+    if spec.egress_port.is_some() || spec.egress_bridge.is_some() {
         return Err(
             "refused: the egress relay has no channel into the Windows sandbox yet".to_string(),
         );
@@ -1301,6 +1341,67 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.len() <= 64, "{a}");
         assert!(!a.contains('/'));
+    }
+
+    #[test]
+    fn parse_aces_refuses_what_does_not_fit() {
+        let mut acl = vec![2u8, 0, 0, 0, 0, 0, 0, 0];
+        acl.extend([0u8, 0, 12, 0, 1, 0, 0, 0, 9, 9, 9, 9]);
+        assert_eq!(parse_aces(&acl, 1).expect("one").len(), 1);
+        assert!(
+            parse_aces(&acl, 2).is_err(),
+            "a second ACE that is not there"
+        );
+        let mut short = acl.clone();
+        short[10] = 2;
+        assert!(
+            parse_aces(&short, 1).is_err(),
+            "an ACE smaller than its header"
+        );
+        let mut long = acl.clone();
+        long[10] = 40;
+        assert!(parse_aces(&long, 1).is_err(), "an ACE past the end");
+    }
+
+    #[test]
+    fn isolation_drops_container_aces_and_refuses_what_it_cannot_read() {
+        let ace = |t: u8, flags: u8, sid: &[u8]| {
+            let mut a = vec![t, flags];
+            a.extend(((8 + sid.len()) as u16).to_le_bytes());
+            a.extend(READ_MASK.to_le_bytes());
+            a.extend(sid);
+            a
+        };
+        let mine = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let other = [1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0];
+        let list = vec![
+            ace(1, 0, &other),
+            ace(0, INHERITED_ACE as u8, &mine),
+            ace(0, INHERITED_ACE as u8, &ALL_PACKAGES[0]),
+            ace(0, INHERITED_ACE as u8, &other),
+        ];
+        let kept = cut_off(list, |s| s == mine || ALL_PACKAGES.iter().any(|a| s == a)).expect("ok");
+        assert_eq!(
+            kept.len(),
+            2,
+            "the container's and all packages' ACEs are gone"
+        );
+        assert!(
+            kept.iter().all(|a| a[1] & INHERITED_ACE as u8 == 0),
+            "made explicit"
+        );
+        assert_eq!(kept[0][0], 1, "order kept: the deny first");
+        for t in UNPARSED_ALLOW_TYPES {
+            let r = cut_off(vec![ace(t, 0, &other)], |_| false);
+            assert!(r.is_err(), "allow type {t} fails closed");
+        }
+    }
+
+    #[test]
+    fn a_running_agent_can_move_to_another_thread() {
+        fn send<T: Send>() {}
+        send::<WindowsAgent>();
+        send::<Container>();
     }
 
     #[test]

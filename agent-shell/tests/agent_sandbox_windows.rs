@@ -75,6 +75,18 @@ fn probe(op: &str) -> i32 {
             0
         }
         ["exit0"] => 0,
+        // Commits and touches <mb> MiB; 0 when that worked.
+        ["alloc", mb] => {
+            let Ok(mb) = mb.parse::<usize>() else {
+                return 98;
+            };
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact(mb << 20).is_err() {
+                return 90;
+            }
+            v.resize(mb << 20, 1);
+            i32::from(v.iter().step_by(4096).map(|b| *b as usize).sum::<usize>() == 0)
+        }
         // Starts a child that outlives this process, and records its pid.
         ["spawn-sleeper", pidfile] => match child("sleep").spawn() {
             Ok(c) => done(std::fs::write(pidfile, c.id().to_string())),
@@ -193,6 +205,7 @@ fn spec_for(base: &Path, read_roots: Vec<PathBuf>, deny_roots: Vec<PathBuf>) -> 
         deny_roots,
         cwd: base.join("wt"),
         egress_port: None,
+        egress_bridge: None,
     }
 }
 
@@ -377,6 +390,59 @@ fn no_direct_network_from_the_sandbox() {
 }
 
 #[test]
+fn a_hard_link_does_not_reopen_a_protected_file() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    std::fs::create_dir(s.base.join("wt\\vault")).expect("mkdir");
+    std::fs::write(s.base.join("wt\\vault\\key.txt"), "TOPSECRET").expect("w");
+    std::fs::hard_link(
+        s.base.join("wt\\vault\\key.txt"),
+        s.base.join("wt\\key-link.txt"),
+    )
+    .expect("hard link");
+    let mut spec = s.spec.clone();
+    spec.deny_roots = vec![s.base.join("wt\\vault")];
+    assert_eq!(
+        run(&spec, &format!("read|{}", s.p("wt\\key-link.txt"))),
+        ACCESS_DENIED,
+        "one security descriptor whatever the link"
+    );
+}
+
+#[test]
+fn a_linked_git_name_is_refused_not_followed() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    // A junction named `.git` in the worktree, pointing outside every grant.
+    let st = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(s.base.join("wt\\.git"))
+        .arg(s.base.join("outside"))
+        .status()
+        .expect("mklink");
+    assert!(st.success(), "junction created");
+    let before = sddl(&s.base.join("outside"));
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &s.spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    );
+    assert!(r.is_err(), "refused before anything starts");
+    assert_eq!(
+        before,
+        sddl(&s.base.join("outside")),
+        "the junction's target is left as it was"
+    );
+}
+
+#[test]
 fn the_parent_environment_does_not_cross_into_the_sandbox() {
     if !available() {
         return;
@@ -448,6 +514,24 @@ fn breakaway_from_the_job_is_refused() {
         "control: a child starts in the job"
     );
     assert_eq!(run(&s.spec, "breakaway"), ACCESS_DENIED);
+}
+
+#[test]
+fn the_job_memory_bound_holds() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(
+        run(&s.spec, "alloc|256"),
+        0,
+        "control: 256 MiB without a bound"
+    );
+    let bounded = WindowsLimits {
+        job_memory_bytes: Some(64 << 20),
+        ..WindowsLimits::default()
+    };
+    assert_ne!(run_with(&s.spec, "alloc|256", &bounded), 0, "64 MiB bound");
 }
 
 #[test]
