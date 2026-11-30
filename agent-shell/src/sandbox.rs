@@ -21,9 +21,12 @@
 //!   read-only masks over `.git/hooks` and the `.env*` files that exist at the top of a granted
 //!   folder ([`bwrap_command`]). `.git/config` is writable (HGW-2), as on macOS. A Landlock fallback is not implemented: with no
 //!   working `bwrap` the backend is unavailable.
-//! - **Windows**: the runner builds and uses a Job Object for bounded process cleanup, but has
-//!   no OS sandbox backend. A Job Object is cleanup containment, not a filesystem, network, or
-//!   security sandbox, so [`SandboxMode::Required`] refuses the run.
+//! - **Windows**: the runner builds and uses a Job Object for bounded process cleanup, but the
+//!   per-command sandbox is off there in 0.6.0 (lead decision (c): the Windows AppContainer has no
+//!   null device, which git and most tools need, see [`crate::windows_refusal`]). A Job Object is
+//!   cleanup containment, not a filesystem, network, or security sandbox, so
+//!   [`SandboxMode::Required`] refuses the run and [`SandboxMode::Preferred`] runs it with a
+//!   report that says it was not sandboxed.
 //!
 //! Detection ([`detect`]) probes the backend once per process by running `true` inside it, so a
 //! `bwrap` that is installed but cannot create namespaces (for example where unprivileged user

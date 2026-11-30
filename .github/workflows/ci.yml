@@ -172,9 +172,15 @@ jobs:
           $run = Join-Path $env:RUNNER_TEMP 'wsb-standard'
           New-Item -ItemType Directory -Force $run | Out-Null
           Copy-Item $exe (Join-Path $run 'suite.exe')
+          # The git stand-in (citrate-sandbox-refuse) cargo built next to the suite.
+          $refuse = Join-Path (Split-Path (Split-Path $exe)) 'citrate-sandbox-refuse.exe'
+          if (-not (Test-Path $refuse)) { throw "no citrate-sandbox-refuse.exe at $refuse" }
+          Copy-Item $refuse (Join-Path $run 'citrate-sandbox-refuse.exe')
           icacls $run /grant "${user}:(OI)(CI)M" | Out-Null
           # A new logon reads the machine environment, not this step's.
           [Environment]::SetEnvironmentVariable('CITRATE_REQUIRE_APPCONTAINER', '1', 'Machine')
+          [Environment]::SetEnvironmentVariable('CITRATE_WSB_REFUSE', (Join-Path $run 'citrate-sandbox-refuse.exe'), 'Machine')
+          $env:CITRATE_WSB_REFUSE = Join-Path $run 'citrate-sandbox-refuse.exe'
           $cred = New-Object System.Management.Automation.PSCredential($user, $secure)
           # Load (create) the account's profile once, then give the suite that profile's folders:
           # Start-Process passes this step's environment, not the account's.

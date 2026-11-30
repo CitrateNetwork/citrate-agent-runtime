@@ -83,6 +83,7 @@ mod git_state;
 pub mod sandbox;
 #[cfg(windows)]
 mod win;
+pub mod windows_refusal;
 
 use sandbox::{Backend, SandboxMode, SandboxPolicy, SandboxSpec, SandboxSummary};
 use serde::Serialize;
