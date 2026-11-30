@@ -99,7 +99,9 @@ dependencies = [
 name = "agent-sidecar"
 version = "0.4.0"
 dependencies = [
+ "agent-client-protocol",
  "axum",
+ "citrate-agent-acp",
  "citrate-agent-anchor",
  "citrate-agent-browser",
  "citrate-agent-checkpoints",
@@ -128,6 +130,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "tower",
 ]

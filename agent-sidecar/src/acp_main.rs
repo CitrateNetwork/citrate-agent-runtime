@@ -104,7 +104,9 @@ pub fn prompt_from(get: impl Fn(&str) -> Option<String>) -> Result<String, Strin
         .map_err(|e| format!("{PROMPT_FILE_ENV}: {e}"))?
         .len();
     if len > MAX_PROMPT_BYTES {
-        return Err(format!("{PROMPT_FILE_ENV}: larger than {MAX_PROMPT_BYTES} bytes"));
+        return Err(format!(
+            "{PROMPT_FILE_ENV}: larger than {MAX_PROMPT_BYTES} bytes"
+        ));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{PROMPT_FILE_ENV}: {e}"))?;
     if text.trim().is_empty() {

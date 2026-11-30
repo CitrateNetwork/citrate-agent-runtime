@@ -96,8 +96,8 @@ use citrate_agent_loop::skills::{
 };
 use citrate_agent_loop::{
     run_turn_with, ContextBudget, Event, EventSink, HostKind, LlmClient, LlmSelfReviewer,
-    LoopConfig, Message, RunOutcome, SelfReviewer, SteerError, SteerInbox, StopFlag, TaintState, ToolCall,
-    ToolHost, ToolOutcome, ToolRegistry, ToolSpec, TurnContext, TurnOptions, Workflow,
+    LoopConfig, Message, RunOutcome, SelfReviewer, SteerError, SteerInbox, StopFlag, TaintState,
+    ToolCall, ToolHost, ToolOutcome, ToolRegistry, ToolSpec, TurnContext, TurnOptions, Workflow,
 };
 
 /// US-1.3 AC2: the most tokens one recorded self-review may use.
@@ -2555,7 +2555,16 @@ impl SessionManager {
         }
         let registry = self.registry_for(&s, None);
         let origins = claim_origins(self.mcp.clone(), self.core_exe.clone());
-        let outcome = gated_chat_turn(&s, &registry, origins, Some(also), stop, history, text, false);
+        let outcome = gated_chat_turn(
+            &s,
+            &registry,
+            origins,
+            Some(also),
+            stop,
+            history,
+            text,
+            false,
+        );
         s.busy.store(false, Ordering::SeqCst);
         s.notify.notify_waiters();
         outcome

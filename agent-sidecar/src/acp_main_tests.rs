@@ -68,7 +68,10 @@ fn route_refuses_a_missing_variable_or_a_token_that_is_not_a_route_token() {
         "CITRATE_ROUTE_TOKEN",
         "CITRATE_ROUTE_MODEL",
     ] {
-        let e: Vec<_> = full_env().into_iter().filter(|(k, _)| *k != missing).collect();
+        let e: Vec<_> = full_env()
+            .into_iter()
+            .filter(|(k, _)| *k != missing)
+            .collect();
         let err = route_from(env(&e)).expect_err("refused");
         assert!(err.contains(missing), "{err}");
     }
@@ -76,7 +79,10 @@ fn route_refuses_a_missing_variable_or_a_token_that_is_not_a_route_token() {
     let mut e = full_env();
     e[1] = ("CITRATE_ROUTE_TOKEN", key.as_str());
     let err = route_from(env(&e)).expect_err("a vendor key is not a route token");
-    assert!(!err.contains(&key), "the refusal never carries the value: {err}");
+    assert!(
+        !err.contains(&key),
+        "the refusal never carries the value: {err}"
+    );
     let mut e = full_env();
     e[0] = ("CITRATE_ROUTE_BASE_URL", "http://10.0.0.5:47300/v1");
     assert!(route_from(env(&e)).is_err(), "plain http only to loopback");
@@ -201,7 +207,10 @@ async fn an_acp_turn_runs_the_same_gates_as_an_http_turn() {
     .await;
     assert_eq!(stop, json!("end_turn"));
     let text = chunks(&ups);
-    assert!(!text.contains(addr), "the unchecked claim never reaches the client: {text}");
+    assert!(
+        !text.contains(addr),
+        "the unchecked claim never reaches the client: {text}"
+    );
     assert!(
         text.contains("no contract was deployed"),
         "the check's own statement replaces the claim: {text}"
@@ -240,6 +249,10 @@ async fn sessions_stop_at_the_sidecar_table_size() {
     })
     .await;
     assert_eq!(v["opened"], json!(sessions::MAX_SESSIONS));
-    assert_eq!(v["extraRefused"], json!(true), "never evicts a live ACP session");
+    assert_eq!(
+        v["extraRefused"],
+        json!(true),
+        "never evicts a live ACP session"
+    );
     assert_eq!(mgr.count(), sessions::MAX_SESSIONS);
 }
