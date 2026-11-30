@@ -229,7 +229,10 @@ fn session_mcp_servers_take_only_http_entries_with_a_valid_name() {
     assert_eq!(cfg.servers.len(), 1);
     assert_eq!(cfg.servers[0].name, "citrate");
     assert_eq!(cfg.servers[0].bearer.as_deref(), Some(bearer.as_str()));
-    assert!(mcp_config_from(&json!([])).expect("none").servers.is_empty());
+    assert!(mcp_config_from(&json!([]))
+        .expect("none")
+        .servers
+        .is_empty());
     for bad in [
         // A command the client names is never started from session/new.
         json!([{"name": "x", "command": "/bin/sh", "args": [], "env": []}]),
@@ -243,7 +246,10 @@ fn session_mcp_servers_take_only_http_entries_with_a_valid_name() {
                {"type": "http", "name": "x", "url": "http://127.0.0.1:2/mcp", "headers": []}]),
     ] {
         let err = mcp_config_from(&bad).expect_err("refused");
-        assert!(!err.contains("a=b"), "no header value in the refusal: {err}");
+        assert!(
+            !err.contains("a=b"),
+            "no header value in the refusal: {err}"
+        );
     }
 }
 

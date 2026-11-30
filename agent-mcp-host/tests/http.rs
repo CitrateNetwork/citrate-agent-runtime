@@ -686,7 +686,10 @@ fn an_http_server_bearer_rides_on_every_request_and_only_there() {
     let auth = seen.lock().expect("seen").auth.clone();
     assert!(auth.len() >= 3, "{auth:?}");
     let want = format!("Bearer {bearer}");
-    assert!(auth.iter().all(|a| a.as_deref() == Some(want.as_str())), "{auth:?}");
+    assert!(
+        auth.iter().all(|a| a.as_deref() == Some(want.as_str())),
+        "{auth:?}"
+    );
 
     let (url, seen, _fx) = start(None);
     let client = McpClient::connect(&http_server("web", &url)).expect("connect");

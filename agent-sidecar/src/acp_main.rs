@@ -149,7 +149,11 @@ pub fn mcp_config_from(servers: &Value) -> Result<McpConfig, String> {
         let url = e["url"].as_str().unwrap_or_default();
         validate_url(url).map_err(|why| format!("MCP server {name:?}: {why}"))?;
         let mut bearer = None;
-        for h in e["headers"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        for h in e["headers"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
             let key = h["name"].as_str().unwrap_or_default();
             let token = h["value"].as_str().and_then(|v| v.strip_prefix("Bearer "));
             match token {
