@@ -257,6 +257,7 @@ const HOST_TOOLS: &[&str] = &[
     "web_search",
     "read_url",
     SKILL_LOAD_TOOL,
+    "forge_build",
     "forge_test",
     "slither_scan",
     "aderyn_scan",
