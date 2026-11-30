@@ -168,6 +168,7 @@ fn session() -> Session {
         deny_roots: vec![],
         cwd: base.join("wt"),
         egress_port: None,
+        egress_bridge: None,
     };
     Session { _dir: dir, spec }
 }
@@ -218,6 +219,7 @@ fn the_sessions_container_reaches_the_relay_through_the_pipe() {
     let bridge =
         PipeBridge::start(&leaf("a"), &c.sid_string().expect("sid"), relay()).expect("bridge");
     assert_eq!(run_in(c, &s.spec, &format!("pipe|{}", bridge.path())), 0);
+    assert!(bridge.is_running(), "still accepting after a connection");
 }
 
 /// A stand-in relay that says `bye` and closes at once.
