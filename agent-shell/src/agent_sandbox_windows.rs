@@ -696,7 +696,10 @@ fn parse_journal(text: &str) -> Result<Journal, String> {
     let mut j = Journal::default();
     for (n, line) in lines.iter().enumerate() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+            if n + 1 == lines.len() && n > 0 {
+                continue;
+            }
+            return Err(format!("line {} is damaged", n + 1));
         };
         let mut entry = || -> Option<()> {
             if n == 0 {
@@ -719,7 +722,13 @@ fn parse_journal(text: &str) -> Result<Journal, String> {
             }
             Some(())
         };
-        let _ = entry();
+        if entry().is_none() {
+            return Err(if n == 0 {
+                "it has no header".to_string()
+            } else {
+                format!("line {} is damaged", n + 1)
+            });
+        }
     }
     if j.profile.is_empty() {
         return Err("it has no header".to_string());
@@ -1539,7 +1548,9 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
-    let _ = check_journal_dir;
+    if let Some(dir) = &limits.journal {
+        check_journal_dir(spec, dir)?;
+    }
     let mut c = Container::create(&profile_name(session))
         .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     if let Some(dir) = &limits.journal {
