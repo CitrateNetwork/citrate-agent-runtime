@@ -1232,6 +1232,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "citrate-agent-egress"
+version = "0.4.0"
+dependencies = [
+ "base64 0.22.1",
+ "citrate-agent-guard",
+ "citrate-agent-shell",
+ "getrandom 0.2.17",
+ "tempfile",
+]
+
+[[package]]
 name = "citrate-agent-escalation"
 version = "0.4.0"
 dependencies = [

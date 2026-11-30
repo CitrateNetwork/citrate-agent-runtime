@@ -10,7 +10,7 @@
 
 use citrate_agent_shell::agent_sandbox::{
     agent_bwrap_command, agent_command, agent_seatbelt_command, agent_seatbelt_profile,
-    AgentSandboxSpec, GitLink,
+    AgentSandboxSpec, EgressBridge, GitLink, EGRESS_FORWARD_IN, EGRESS_SOCKET_IN,
 };
 use citrate_agent_shell::sandbox::Backend;
 use std::ffi::OsString;
@@ -84,6 +84,8 @@ impl Fx {
             read_roots: vec![self.p("tools")],
             deny_roots: vec![self.p("appdata")],
             cwd: self.wt(),
+            egress_port: None,
+            egress_bridge: None,
         }
     }
 }
@@ -565,6 +567,183 @@ fn agent_process_profile_denies_app_data_and_keychain() {
     s.deny_roots = vec![fx.p("appdata/wallet")];
     let (ok, out, _) = run_in(&b, &s, &format!("cat {}", sq(&vault)));
     assert!(!ok && !out.contains("wallet"), "{out}");
+}
+
+// ------------------------------------------------------------------------------------------
+// L2-WP10 (part b): the session egress relay is the only way out
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn seatbelt_profile_allows_only_the_relay_port() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let p = agent_seatbelt_profile(&s);
+    let net: Vec<&str> = p.lines().filter(|l| l.contains("network")).collect();
+    assert_eq!(
+        net,
+        vec!["(allow network-outbound (remote tcp \"localhost:47811\"))"],
+        "{p}"
+    );
+}
+
+#[test]
+fn the_summary_names_the_relay_when_there_is_one() {
+    let fx = Fx::new();
+    let b = Backend::Seatbelt {
+        exe: PathBuf::from("/usr/bin/sandbox-exec"),
+    };
+    let none = fx.spec().summary(&b);
+    assert_eq!(none.network, "denied");
+    assert!(none.summary.contains("no network;"), "{}", none.summary);
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let relay = s.summary(&b);
+    assert_eq!(relay.network, "relay");
+    assert!(
+        relay
+            .summary
+            .contains("network only through the session's egress relay")
+            && !relay.summary.contains("no network"),
+        "{}",
+        relay.summary
+    );
+}
+
+#[test]
+fn a_zero_egress_port_is_refused() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.egress_port = Some(0);
+    assert!(s.validate().is_err());
+}
+
+#[test]
+fn bwrap_refuses_an_egress_port_until_its_channel_exists() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let b = Backend::Bwrap {
+        exe: PathBuf::from("/usr/bin/bwrap"),
+    };
+    let e = agent_command(&b, &s, Path::new("/bin/sh"), &[]).expect_err("refused");
+    assert!(e.contains("egress"), "{e}");
+}
+
+/// A bridge socket and a forwarder file in the fixture (the socket is a real listening one).
+fn with_bridge(fx: &Fx) -> (AgentSandboxSpec, std::os::unix::net::UnixListener) {
+    let sock = fx.p("egress.sock");
+    let l = std::os::unix::net::UnixListener::bind(&sock).expect("socket");
+    std::fs::write(fx.p("tools/bin/forward"), "#!/bin/sh\n").expect("forwarder");
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    s.egress_bridge = Some(EgressBridge {
+        socket: sock,
+        forwarder: fx.p("tools/bin/forward"),
+    });
+    (s, l)
+}
+
+#[test]
+fn bwrap_binds_the_bridge_and_runs_the_agent_under_the_forwarder() {
+    let fx = Fx::new();
+    let (s, _l) = with_bridge(&fx);
+    let a = strs(&agent_bwrap_command(
+        &s,
+        Path::new("/bin/sh"),
+        &["-c".into(), "true".into()],
+    ));
+    let has = |w: &[&str]| a.windows(w.len()).any(|x| x == w);
+    let fwd = fx.p("tools/bin/forward").display().to_string();
+    let sock = fx.p("egress.sock").display().to_string();
+    assert!(has(&["--ro-bind", &fwd, EGRESS_FORWARD_IN]), "{a:?}");
+    assert!(has(&["--bind", &sock, EGRESS_SOCKET_IN]), "{a:?}");
+    let tail: Vec<&str> = a[a.iter().position(|x| x == "--").expect("--") + 1..]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            EGRESS_FORWARD_IN,
+            "--port",
+            "47811",
+            "--socket",
+            EGRESS_SOCKET_IN,
+            "--",
+            "/bin/sh",
+            "-c",
+            "true"
+        ]
+    );
+    // Network stays unshared: the bridge is the only way out.
+    assert!(a.iter().any(|x| x == "--unshare-all"));
+    assert!(!a.iter().any(|x| x == "--share-net"));
+    // Without a bridge nothing changes.
+    let plain = strs(&agent_bwrap_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    assert!(!plain.iter().any(|x| x == EGRESS_FORWARD_IN));
+}
+
+#[test]
+fn the_egress_bridge_needs_a_port_a_socket_and_a_file() {
+    let fx = Fx::new();
+    let (good, _l) = with_bridge(&fx);
+    good.validate().expect("valid");
+    let mut s = good.clone();
+    s.egress_port = None;
+    assert!(s.validate().is_err(), "a bridge without a port");
+    let mut s = good.clone();
+    s.egress_bridge.as_mut().expect("bridge").socket = fx.p("tools/bin/tool.txt");
+    assert!(s.validate().is_err(), "the socket must be a socket");
+    let mut s = good.clone();
+    s.egress_bridge.as_mut().expect("bridge").forwarder = fx.p("tools/bin/missing");
+    assert!(s.validate().is_err(), "the forwarder must exist");
+    let mut s = good.clone();
+    s.egress_bridge.as_mut().expect("bridge").forwarder = PathBuf::from("bin/forward");
+    assert!(s.validate().is_err(), "absolute paths only");
+    let mut s = good;
+    s.egress_bridge.as_mut().expect("bridge").forwarder = fx.p("tools/bin");
+    assert!(s.validate().is_err(), "the forwarder is a file");
+}
+
+#[test]
+fn bwrap_with_a_bridge_is_not_refused_for_egress() {
+    let fx = Fx::new();
+    let (s, _l) = with_bridge(&fx);
+    let b = Backend::Bwrap {
+        exe: PathBuf::from("/usr/bin/bwrap"),
+    };
+    if let Err(e) = agent_command(&b, &s, Path::new("/bin/sh"), &[]) {
+        assert!(!e.contains("egress"), "{e}");
+    }
+}
+
+/// macOS: the agent reaches the relay's port on 127.0.0.1 and nothing else, loopback included.
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_cannot_reach_any_other_port() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    other.set_nonblocking(true).expect("nonblocking");
+    let (rp, op) = (
+        relay.local_addr().expect("addr").port(),
+        other.local_addr().expect("addr").port(),
+    );
+    let mut s = fx.spec();
+    s.egress_port = Some(rp);
+    let dial = |port: u16| format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    // /bin/sh is bash on macOS, which has /dev/tcp. Controls: both ports open without a sandbox.
+    assert!(run_open(&fx.wt(), &format!("/bin/bash -c '{}'", dial(op))));
+    let _ = other.accept();
+    let (ok, _, err) = run_in(&b, &s, &format!("/bin/bash -c '{}'", dial(rp)));
+    assert!(ok, "the relay port is reachable: {err}");
+    for script in [dial(op), "exec 3<>/dev/tcp/1.1.1.1/443".to_string()] {
+        let (ok, _, _) = run_in(&b, &s, &format!("/bin/bash -c '{script}'"));
+        assert!(!ok, "refused: {script}");
+    }
+    assert!(other.accept().is_err(), "nothing reached the other port");
 }
 
 #[test]
