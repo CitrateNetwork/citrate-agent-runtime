@@ -472,3 +472,78 @@ fn compiled_allowlist_is_exact_public_names() {
     }
     assert!(!list.allows("localhost", 443));
 }
+
+// ---------------------------------------------------------------- review follow-ups (security#216)
+
+/// N1: a refused request's host reaches the record bounded and with only host characters.
+#[test]
+fn refusal_records_carry_a_bounded_clean_host() {
+    let r = rig();
+    let long = format!("{}\u{202e}x\u{7}y", "a".repeat(300));
+    let mut s = TcpStream::connect(r.proxy.addr()).expect("reach");
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    s.write_all(format!("CONNECT {long}:443 HTTP/1.1\r\n\r\n").as_bytes())
+        .expect("send");
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).expect("status");
+    assert!(line.starts_with("HTTP/1.1 407"), "{line}");
+    let rec = r.records.wait_for(1)[0].clone();
+    assert!(rec.host.chars().count() <= 253, "{}", rec.host.len());
+    assert!(
+        rec.host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-:[]?".contains(c)),
+        "{:?}",
+        rec.host
+    );
+}
+
+/// N4: a long one-way download (the agent sends nothing) is not cut by the idle bound while
+/// bytes still flow the other way; a tunnel idle both ways is closed.
+#[test]
+fn one_way_traffic_keeps_the_tunnel_open() {
+    // A host that streams 20 chunks 60 ms apart, then waits (never reads).
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let host = l.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            for _ in 0..20 {
+                if s.write_all(b"chunk").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+    let records = Arc::new(Records::default());
+    let mut cfg = EgressConfig::new("sess-a", records.clone());
+    cfg.resolver = FakeResolver::with(&[(NPM, &[PUBLIC])]);
+    cfg.connector = Arc::new(FakeConnector {
+        echo: host,
+        asked: Mutex::new(Vec::new()),
+    });
+    cfg.idle_timeout = Duration::from_millis(300);
+    let proxy = EgressProxy::start(cfg).expect("start");
+    let c = creds_of(&proxy);
+    let (code, mut s) = connect_via(&proxy, &format!("{NPM}:443"), Some(&c));
+    assert_eq!(code, 200);
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    // 1.2 s of downstream-only traffic, four times the idle bound.
+    let mut got = Vec::new();
+    let mut buf = [0u8; 64];
+    while got.len() < 100 {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    assert_eq!(got.len(), 100, "all 20 chunks arrived");
+    // Then idle both ways: the relay closes the tunnel within a few idle bounds.
+    let start = Instant::now();
+    let closed = matches!(s.read(&mut buf), Ok(0));
+    assert!(closed, "an idle tunnel is closed");
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    let rec = records.wait_for(1)[0].clone();
+    assert_eq!((rec.decision, rec.bytes_in), (Decision::Allowed, 100));
+}
