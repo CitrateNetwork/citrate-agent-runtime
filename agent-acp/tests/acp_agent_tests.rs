@@ -71,6 +71,7 @@ impl SessionBuilder for Builder {
                 ToolRegistry::new(vec![spec])
                     .with_host(HostKind::Core, Arc::new(Fixed("height 5"))),
             ),
+            turn: None,
         })
     }
 }

@@ -18,6 +18,7 @@
 //!
 //! NB — this is NOT `hermes/` (the Discord command-plane bot). Different program, distinct binary.
 
+pub mod acp_main;
 pub mod action_approvals;
 pub mod anchor;
 pub mod auto_approve;

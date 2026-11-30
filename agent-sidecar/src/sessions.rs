@@ -96,7 +96,7 @@ use citrate_agent_loop::skills::{
 };
 use citrate_agent_loop::{
     run_turn_with, ContextBudget, Event, EventSink, HostKind, LlmClient, LlmSelfReviewer,
-    LoopConfig, Message, SelfReviewer, SteerError, SteerInbox, StopFlag, TaintState, ToolCall,
+    LoopConfig, Message, RunOutcome, SelfReviewer, SteerError, SteerInbox, StopFlag, TaintState, ToolCall,
     ToolHost, ToolOutcome, ToolRegistry, ToolSpec, TurnContext, TurnOptions, Workflow,
 };
 
@@ -2498,58 +2498,67 @@ impl SessionManager {
         let s = session.clone();
         let (mcp, core_exe) = (self.mcp.clone(), self.core_exe.clone());
         tokio::task::spawn_blocking(move || {
-            let session_sink = SessionSink(s.clone());
-            let mut observers: Vec<&dyn EventSink> = vec![s.metering.as_ref()];
-            if let Some((rec, _)) = &s.trajectory {
-                observers.push(rec.as_ref());
-            }
-            let tee = TeeSink {
-                observers,
-                last: &session_sink,
-            };
             let mut history = s.history.lock().map(|h| h.clone()).unwrap_or_default();
-            // core#681: every final answer is checked for deploy claims before anyone reads it.
-            let sink = crate::deploy_claims::ClaimGuardSink::new(
-                &tee,
-                &s.claims,
-                s.claim_reader.as_ref(),
-                member_texts(&history, Some(&text)),
-                assistant_texts(&history),
-                vec![s.cfg.system_prompt.clone()],
-                claim_origins(mcp.clone(), core_exe.clone()),
+            // #691: chat turns take steering; workflow attempts (s.opts) do not.
+            let stop = s.stop.clone();
+            gated_chat_turn(
+                &s,
+                &registry,
+                claim_origins(mcp, core_exe),
+                None,
+                &stop,
+                &mut history,
+                &text,
+                true,
             );
-            // US-6.1 AC2 / US-6.2: a deploy request while the gate blocks is answered with the
-            // refusal, the findings and the proposed fix, without a model call or any tool call.
-            match s.deploy_guard().and_then(|g| g.answer_to(&text)) {
-                Some(refusal) => answer_without_model(&sink, &mut history, &text, refusal),
-                None => {
-                    // #691: chat turns take steering; workflow attempts (s.opts) do not.
-                    let opts = TurnOptions {
-                        steer: Some(s.steer.clone()),
-                        ..s.opts.clone()
-                    };
-                    run_turn_with(
-                        &s.cfg,
-                        &opts,
-                        s.llm.as_ref(),
-                        &registry,
-                        &sink,
-                        &s.stop,
-                        &mut history,
-                        &text,
-                    );
-                }
-            }
-            crate::deploy_claims::apply_corrections(&mut history, &sink.corrections());
             if let Ok(mut h) = s.history.lock() {
                 *h = history;
             }
-            // Workflow verdicts arrive after `done`, so drain only once the turn has returned.
-            s.metering_store.append(s.metering.take_records());
             s.busy.store(false, Ordering::SeqCst);
             s.notify.notify_waiters();
         });
         Ok(run_id)
+    }
+
+    /// L1-WP07b: the loop parts of session `id` (what `agent-acp` reports a session runs with). Its
+    /// turns run through [`Self::acp_turn`], never through these parts alone.
+    pub fn loop_parts(
+        &self,
+        id: &str,
+    ) -> Option<(LoopConfig, TurnOptions, Arc<dyn LlmClient>, ToolRegistry)> {
+        let s = self.get(id)?;
+        let registry = self.registry_for(&s, None);
+        Some((s.cfg.clone(), s.opts.clone(), s.llm.clone(), registry))
+    }
+
+    /// L1-WP07b: one ACP prompt turn of session `id`, through the same gates as [`Self::send`]
+    /// (deploy guard, final-answer deploy-claim check, metering, trajectory). `history` is the ACP
+    /// session's own; `also` sees every event the session's log sees; `stop` is the ACP turn's.
+    /// No capsule skills over ACP yet (their chain effects are approved over HTTP), and no
+    /// steering (ACP has no steer request).
+    pub fn acp_turn(
+        &self,
+        id: &str,
+        also: &dyn EventSink,
+        stop: &StopFlag,
+        history: &mut Vec<Message>,
+        text: &str,
+    ) -> RunOutcome {
+        let Some(s) = self.get(id) else {
+            return RunOutcome::Failed("this session is no longer open; start a new one".into());
+        };
+        if s.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return RunOutcome::Failed("a turn is already running in this session".into());
+        }
+        let registry = self.registry_for(&s, None);
+        let origins = claim_origins(self.mcp.clone(), self.core_exe.clone());
+        let outcome = gated_chat_turn(&s, &registry, origins, Some(also), stop, history, text, false);
+        s.busy.store(false, Ordering::SeqCst);
+        s.notify.notify_waiters();
+        outcome
     }
 
     /// #691: add a member message to the chat turn `run` (the id [`SessionManager::send`]
@@ -2599,6 +2608,73 @@ impl SessionManager {
     pub fn count(&self) -> usize {
         self.sessions.lock().map(|s| s.len()).unwrap_or(0)
     }
+}
+
+/// One chat turn of `s` with every gate it has: the deploy guard's refusal without a model call
+/// (US-6.1 AC2 / US-6.2), the final-answer deploy-claim check (core#681), metering (HUP-S7.5) and
+/// the trajectory recorder (HUP-S9.3). The HTTP route ([`SessionManager::send`]) and the ACP
+/// transport ([`SessionManager::acp_turn`], L1-WP07b) both run it, so neither has fewer gates.
+#[allow(clippy::too_many_arguments)]
+fn gated_chat_turn(
+    s: &Arc<Session>,
+    registry: &ToolRegistry,
+    origins: crate::deploy_claims::OriginFn<'static>,
+    also: Option<&dyn EventSink>,
+    stop: &StopFlag,
+    history: &mut Vec<Message>,
+    text: &str,
+    steer: bool,
+) -> RunOutcome {
+    let session_sink = SessionSink(s.clone());
+    let mut observers: Vec<&dyn EventSink> = vec![s.metering.as_ref()];
+    if let Some((rec, _)) = &s.trajectory {
+        observers.push(rec.as_ref());
+    }
+    if let Some(a) = also {
+        observers.push(a);
+    }
+    let tee = TeeSink {
+        observers,
+        last: &session_sink,
+    };
+    // core#681: every final answer is checked for deploy claims before anyone reads it.
+    let sink = crate::deploy_claims::ClaimGuardSink::new(
+        &tee,
+        &s.claims,
+        s.claim_reader.as_ref(),
+        member_texts(history, Some(text)),
+        assistant_texts(history),
+        vec![s.cfg.system_prompt.clone()],
+        origins,
+    );
+    // US-6.1 AC2 / US-6.2: a deploy request while the gate blocks is answered with the refusal,
+    // the findings and the proposed fix, without a model call or any tool call.
+    let outcome = match s.deploy_guard().and_then(|g| g.answer_to(text)) {
+        Some(refusal) => {
+            answer_without_model(&sink, history, text, refusal.clone());
+            RunOutcome::Answered(refusal)
+        }
+        None => {
+            let opts = TurnOptions {
+                steer: steer.then(|| s.steer.clone()),
+                ..s.opts.clone()
+            };
+            run_turn_with(
+                &s.cfg,
+                &opts,
+                s.llm.as_ref(),
+                registry,
+                &sink,
+                stop,
+                history,
+                text,
+            )
+        }
+    };
+    crate::deploy_claims::apply_corrections(history, &sink.corrections());
+    // Workflow verdicts arrive after `done`, so drain only once the turn has returned.
+    s.metering_store.append(s.metering.take_records());
+    outcome
 }
 
 /// core#681: where each call of a turn ran, for the deploy-claim check: core-hosted calls are
