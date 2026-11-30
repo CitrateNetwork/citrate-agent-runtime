@@ -3,7 +3,7 @@
 //! (axum) driven by the agent-mcp-host test fixture.
 
 #[path = "../../agent-mcp-host/fixtures/logic.rs"]
-mod fixture_logic;
+pub(super) mod fixture_logic;
 
 use super::*;
 use axum::body::{Body, Bytes};

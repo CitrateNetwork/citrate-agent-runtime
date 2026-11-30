@@ -15,9 +15,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-
-#[path = "../../agent-mcp-host/fixtures/logic.rs"]
-mod fixture_logic;
+// The agent-mcp-host fixture, loaded once by mcp_session_tests.
+use super::mcp_session_tests::fixture_logic;
 
 const TOKEN: &str = "cmp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -305,7 +304,10 @@ fn start_recording_mcp_server() -> (String, Arc<Mutex<Vec<Option<String>>>>) {
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> axum::response::Response {
-        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         seen.lock().unwrap().push(auth);
         let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
@@ -316,7 +318,8 @@ fn start_recording_mcp_server() -> (String, Arc<Mutex<Vec<Option<String>>>>) {
             Some(fixture_logic::Out::Msg(v)) => {
                 let mut r = ([("content-type", "application/json")], v.to_string()).into_response();
                 if is_init {
-                    r.headers_mut().insert("mcp-session-id", "acp-fx".parse().unwrap());
+                    r.headers_mut()
+                        .insert("mcp-session-id", "acp-fx".parse().unwrap());
                 }
                 r
             }
@@ -335,7 +338,9 @@ fn start_recording_mcp_server() -> (String, Arc<Mutex<Vec<Option<String>>>>) {
             .build()
             .expect("runtime");
         rt.block_on(async move {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
             let _ = tx.send(l.local_addr().expect("addr"));
             let app = axum::Router::new()
                 .route("/mcp", axum::routing::post(endpoint))
@@ -377,13 +382,28 @@ async fn an_acp_session_calls_its_own_mcp_server_with_its_bearer() {
         .find(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "c1")
         .unwrap_or_else(|| panic!("a tool_call_update for c1: {ups:?}"));
     assert_eq!(result["status"], json!("completed"), "{result}");
-    assert!(result.to_string().contains("echo: from acp"), "the server's answer: {result}");
+    assert!(
+        result.to_string().contains("echo: from acp"),
+        "the server's answer: {result}"
+    );
     let auth = seen.lock().unwrap().clone();
     let want = format!("Bearer {bearer}");
     assert!(auth.len() >= 3, "handshake, list and call: {auth:?}");
-    assert!(auth.iter().all(|a| a.as_deref() == Some(want.as_str())), "{auth:?}");
+    assert!(
+        auth.iter().all(|a| a.as_deref() == Some(want.as_str())),
+        "{auth:?}"
+    );
     // MCP output is untrusted: the sidecar session is tainted by that server's tool.
-    let id = mgr.list().first().map(|s| s.id.clone()).expect("one sidecar session");
-    let sources = mgr.get(&id).expect("session").taint().sources().expect("readable");
+    let id = mgr
+        .list()
+        .first()
+        .map(|s| s.id.clone())
+        .expect("one sidecar session");
+    let sources = mgr
+        .get(&id)
+        .expect("session")
+        .taint()
+        .sources()
+        .expect("readable");
     assert!(sources.iter().any(|s| s.contains("citrate")), "{sources:?}");
 }
