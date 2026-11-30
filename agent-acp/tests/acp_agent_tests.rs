@@ -409,10 +409,15 @@ async fn the_session_cap_is_enforced() {
 // L1-WP07c: session/load from the saved history
 // ---------------------------------------------------------------------------------------------
 
-async fn load(cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>, sid: &str) -> Result<(), Error> {
-    cx.send_request(cast::<agent_client_protocol::v1::schema::LoadSessionRequest>(
-        json!({"sessionId": sid, "cwd": "/tmp/ws", "mcpServers": []}),
-    ))
+async fn load(
+    cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    sid: &str,
+) -> Result<(), Error> {
+    cx.send_request(
+        cast::<agent_client_protocol::v1::schema::LoadSessionRequest>(
+            json!({"sessionId": sid, "cwd": "/tmp/ws", "mcpServers": []}),
+        ),
+    )
     .block_task()
     .await?;
     Ok(())
@@ -420,8 +425,15 @@ async fn load(cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol
 
 #[tokio::test(flavor = "multi_thread")]
 async fn initialize_advertises_load_only_with_a_store() {
-    let (init, _) = with_agent(builder_with_store(vec![]), |cx| async move { Ok(init_and_new(&cx).await?.0) }).await;
-    assert_eq!(init.pointer("/agentCapabilities/loadSession"), Some(&json!(true)), "{init}");
+    let (init, _) = with_agent(builder_with_store(vec![]), |cx| async move {
+        Ok(init_and_new(&cx).await?.0)
+    })
+    .await;
+    assert_eq!(
+        init.pointer("/agentCapabilities/loadSession"),
+        Some(&json!(true)),
+        "{init}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -438,9 +450,11 @@ async fn session_load_resumes_saved_history() {
     // Second connection (as after a restart of the client): load it, then ask again.
     let s2 = sid.clone();
     let (stop, ups) = with_agent(b.clone(), |cx| async move {
-        cx.send_request(cast::<InitializeRequest>(json!({"protocolVersion": 1, "clientCapabilities": {}})))
-            .block_task()
-            .await?;
+        cx.send_request(cast::<InitializeRequest>(
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        ))
+        .block_task()
+        .await?;
         load(&cx, &s2).await?;
         prompt(&cx, &s2, "what did I ask you to remember?").await
     })
@@ -448,12 +462,35 @@ async fn session_load_resumes_saved_history() {
     assert_eq!(stop, json!("end_turn"));
     let replay: Vec<(String, String)> = ups
         .iter()
-        .filter_map(|u| Some((u["sessionUpdate"].as_str()?.to_string(), u.pointer("/content/text")?.as_str()?.to_string())))
+        .filter_map(|u| {
+            Some((
+                u["sessionUpdate"].as_str()?.to_string(),
+                u.pointer("/content/text")?.as_str()?.to_string(),
+            ))
+        })
         .collect();
-    assert_eq!(replay[0], ("user_message_chunk".to_string(), "remember 42".to_string()), "{replay:?}");
-    assert_eq!(replay[1], ("agent_message_chunk".to_string(), "Noted: 42.".to_string()), "{replay:?}");
-    let seen: Vec<String> = b.llm.last.lock().unwrap().iter().map(|m| m.content.clone()).collect();
-    assert!(seen.iter().any(|c| c == "remember 42"), "the loaded history reaches the model: {seen:?}");
+    assert_eq!(
+        replay[0],
+        ("user_message_chunk".to_string(), "remember 42".to_string()),
+        "{replay:?}"
+    );
+    assert_eq!(
+        replay[1],
+        ("agent_message_chunk".to_string(), "Noted: 42.".to_string()),
+        "{replay:?}"
+    );
+    let seen: Vec<String> = b
+        .llm
+        .last
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert!(
+        seen.iter().any(|c| c == "remember 42"),
+        "the loaded history reaches the model: {seen:?}"
+    );
     assert!(seen.iter().any(|c| c == "Noted: 42."), "{seen:?}");
 }
 
@@ -471,7 +508,13 @@ async fn load_of_an_unknown_session_is_an_error() {
 async fn session_ids_differ_across_agent_processes() {
     // Two agents (as two processes would be) never hand out the same id, so a saved history is
     // never loaded into another session.
-    let (a, _) = with_agent(builder(vec![]), |cx| async move { Ok(json!(init_and_new(&cx).await?.1)) }).await;
-    let (b, _) = with_agent(builder(vec![]), |cx| async move { Ok(json!(init_and_new(&cx).await?.1)) }).await;
+    let (a, _) = with_agent(builder(vec![]), |cx| async move {
+        Ok(json!(init_and_new(&cx).await?.1))
+    })
+    .await;
+    let (b, _) = with_agent(builder(vec![]), |cx| async move {
+        Ok(json!(init_and_new(&cx).await?.1))
+    })
+    .await;
     assert_ne!(a, b);
 }
