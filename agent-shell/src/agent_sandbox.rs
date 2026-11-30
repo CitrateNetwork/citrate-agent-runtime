@@ -17,8 +17,11 @@
 //!   every allow, so a deny root inside a read root stays unreadable.
 //! - **No network**, except TCP to the session's egress relay on 127.0.0.1 when the spec names
 //!   its port ([`AgentSandboxSpec::egress_port`], `agent-egress`, L2-WP10). macOS: one Seatbelt
-//!   rule, outbound TCP to `localhost:<port>`. Linux: refused until the relay's channel into the
-//!   bubblewrap namespace exists (L2-WP10 part b2); without a port, no network at all.
+//!   rule, outbound TCP to `localhost:<port>`. Linux: the network stays unshared; the relay's
+//!   bridge socket and the `citrate-egress-forward` program ([`EgressBridge`]) are bound in, and
+//!   the agent runs under the forwarder, which listens on 127.0.0.1:<port> inside the namespace
+//!   and forwards to the socket. A port without a bridge is refused on Linux. Without a port, no
+//!   network at all.
 //!
 //! Protections inside the writable folders, on top of the allows (the same ones the per-command
 //! runner enforces, `crate::sandbox`, and the Windows ADR names for L2-WP11b):
@@ -74,6 +77,20 @@ pub struct GitLink {
     pub admin_dir: PathBuf,
 }
 
+/// The Linux channel to the session relay (`agent-egress` bridge): the host-side socket and the
+/// forwarder program, both bound into the sandbox at fixed paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressBridge {
+    /// The bridge's Unix socket (`citrate_agent_egress::bridge::UnixBridge`).
+    pub socket: PathBuf,
+    /// The `citrate-egress-forward` executable.
+    pub forwarder: PathBuf,
+}
+
+/// Where the bridge socket and the forwarder appear inside the Linux sandbox.
+pub const EGRESS_SOCKET_IN: &str = "/.citrate-egress/egress.sock";
+pub const EGRESS_FORWARD_IN: &str = "/.citrate-egress/forward";
+
 /// Everything the sandbox needs for one agent process. Every path is absolute and canonical.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSandboxSpec {
@@ -95,6 +112,8 @@ pub struct AgentSandboxSpec {
     /// The session's egress relay port on 127.0.0.1 (`agent-egress`), the agent's only network
     /// route. `None`: no network.
     pub egress_port: Option<u16>,
+    /// Linux: the channel to that relay (required with a port on bubblewrap; unused on macOS).
+    pub egress_bridge: Option<EgressBridge>,
 }
 
 /// Admin-folder files that point git somewhere else, name the session's branch (`HEAD`) or hold
@@ -119,6 +138,20 @@ const ADMIN_INFO: &str = "info";
 
 /// The unprivileged user and group the agent is inside the Linux sandbox (`nobody`).
 pub const AGENT_ID: &str = "65534";
+
+/// A Unix socket (never on Windows, whose relay channel is a named pipe, ADR-2026-11-28).
+fn is_socket(m: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        m.file_type().is_socket()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        false
+    }
+}
 
 fn is_canonical_existing(p: &Path) -> bool {
     p.is_absolute() && std::fs::canonicalize(p).map(|c| c == p).unwrap_or(false)
@@ -201,6 +234,29 @@ impl AgentSandboxSpec {
         }
         if self.egress_port == Some(0) {
             return Err("refused: the egress relay port must not be 0".to_string());
+        }
+        if let Some(e) = &self.egress_bridge {
+            if self.egress_port.is_none() {
+                return Err("refused: an egress bridge without a relay port".to_string());
+            }
+            let meta = |p: &Path| {
+                is_plain_absolute(p)
+                    .then(|| std::fs::metadata(p).ok())
+                    .flatten()
+                    .filter(|_| is_canonical_existing(p))
+            };
+            if !meta(&e.socket).is_some_and(|m| is_socket(&m)) {
+                return Err(format!(
+                    "refused: the egress socket {} must be an existing, canonical socket",
+                    e.socket.display()
+                ));
+            }
+            if !meta(&e.forwarder).is_some_and(|m| m.is_file()) {
+                return Err(format!(
+                    "refused: the egress forwarder {} must be an existing, canonical file",
+                    e.forwarder.display()
+                ));
+            }
         }
         if !within(&self.cwd, &self.worktree) {
             return Err("refused: the agent must start inside its worktree".to_string());
@@ -589,7 +645,36 @@ pub fn agent_bwrap_command(
             push(&["--ro-bind".as_ref(), "/dev/null".as_ref(), d.as_os_str()]);
         }
     }
+    // L2-WP10: the relay's bridge socket and the forwarder, at fixed paths; the agent runs under
+    // the forwarder, which listens on 127.0.0.1:<port> in this namespace.
+    let egress = match (spec.egress_port, &spec.egress_bridge) {
+        (Some(port), Some(e)) => {
+            push(&[
+                "--ro-bind".as_ref(),
+                e.forwarder.as_os_str(),
+                EGRESS_FORWARD_IN.as_ref(),
+                "--bind".as_ref(),
+                e.socket.as_os_str(),
+                EGRESS_SOCKET_IN.as_ref(),
+            ]);
+            Some(port)
+        }
+        _ => None,
+    };
     push(&["--chdir".as_ref(), spec.cwd.as_os_str(), "--".as_ref()]);
+    if let Some(port) = egress {
+        a.extend(
+            [
+                EGRESS_FORWARD_IN,
+                "--port",
+                &port.to_string(),
+                "--socket",
+                EGRESS_SOCKET_IN,
+                "--",
+            ]
+            .map(OsString::from),
+        );
+    }
     a.push(program.as_os_str().to_owned());
     a.extend(args.iter().map(OsString::from));
     a
@@ -729,9 +814,13 @@ pub fn agent_command(
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
     }
-    if spec.egress_port.is_some() && matches!(backend, Backend::Bwrap { .. }) {
+    if spec.egress_port.is_some()
+        && spec.egress_bridge.is_none()
+        && matches!(backend, Backend::Bwrap { .. })
+    {
         return Err(
-            "refused: the egress relay has no channel into the Linux sandbox yet".to_string(),
+            "refused: the egress relay needs its bridge socket to reach the Linux sandbox"
+                .to_string(),
         );
     }
     agent_backend_check(backend).map_err(|e| format!("refused: {e}"))?;

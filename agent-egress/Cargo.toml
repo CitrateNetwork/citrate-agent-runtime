@@ -28,3 +28,5 @@ windows-sys = { version = "0.61", features = [
 # The live Windows test runs the pipe's client inside the real agent sandbox.
 citrate-agent-shell = { path = "../agent-shell" }
 tempfile = "3"
+# The live Linux test runs the forwarder under the real agent sandbox.
+citrate-agent-shell = { path = "../agent-shell" }
