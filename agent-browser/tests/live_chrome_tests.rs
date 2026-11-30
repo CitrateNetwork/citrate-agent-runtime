@@ -234,12 +234,7 @@ fn attach_needs_consent_per_session_and_per_origin() {
     };
     let (base, log) = common::serve_logged();
     // Stand-in for the member's own Chrome, started with remote debugging on a known port.
-    let port = common::free_port();
-    let mut members_chrome = MembersChrome::start(&exe, port);
-    assert!(
-        wait_for(|| attach_ws_url(port, Duration::from_secs(1)).ok(), 20).is_some(),
-        "the stand-in Chrome listens on {port}"
-    );
+    let (mut members_chrome, port) = MembersChrome::start_listening(&exe);
 
     let svc = BrowserService::new(common::config(exe));
     // No consent, nothing contacted.
@@ -358,6 +353,35 @@ impl MembersChrome {
 
     fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// A stand-in Chrome whose debugging endpoint answers, and its port. `free_port` only finds a
+    /// port that was free a moment ago: when another test takes it first, this Chrome cannot bind
+    /// and exits, so it starts again on a new port (at most three tries). A slow start on a busy
+    /// runner gets up to 60 s per try (main 09282091 failed at a fixed 20 s).
+    fn start_listening(exe: &std::path::Path) -> (Self, u16) {
+        let mut tried = vec![];
+        for _ in 0..3 {
+            let port = common::free_port();
+            let mut chrome = MembersChrome::start(exe, port);
+            let up = wait_for(
+                || {
+                    if attach_ws_url(port, Duration::from_secs(1)).is_ok() {
+                        Some(true)
+                    } else if !chrome.is_running() {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                },
+                60,
+            );
+            if up == Some(true) {
+                return (chrome, port);
+            }
+            tried.push(port);
+        }
+        panic!("the stand-in Chrome never listened (ports tried: {tried:?})");
     }
 }
 
