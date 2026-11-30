@@ -165,21 +165,25 @@ jobs:
           $exe = (Resolve-Path $m.Groups[1].Value).Path
           $user = 'citratewsb'
           $pw = 'Wsb-' + [guid]::NewGuid().ToString('N') + '-a1!'
-          net user $user $pw /add | Out-Null
-          if ((net localgroup Administrators) -match "^$user$") { throw "$user must not be an administrator" }
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Users' -Member $user
+          if (Get-LocalGroupMember -Group 'Administrators' | Where-Object { $_.Name -like "*\$user" }) { throw "$user must not be an administrator" }
           $run = Join-Path $env:RUNNER_TEMP 'wsb-standard'
           New-Item -ItemType Directory -Force $run | Out-Null
           Copy-Item $exe (Join-Path $run 'suite.exe')
           icacls $run /grant "${user}:(OI)(CI)M" | Out-Null
           # A new logon reads the machine environment, not this step's.
           [Environment]::SetEnvironmentVariable('CITRATE_REQUIRE_APPCONTAINER', '1', 'Machine')
-          $cred = New-Object System.Management.Automation.PSCredential($user, (ConvertTo-SecureString $pw -AsPlainText -Force))
+          $cred = New-Object System.Management.Automation.PSCredential($user, $secure)
           $p = Start-Process -FilePath (Join-Path $run 'suite.exe') -ArgumentList '--test-threads=1','--nocapture' `
             -Credential $cred -LoadUserProfile -WorkingDirectory $run -Wait -PassThru `
             -RedirectStandardOutput (Join-Path $run 'out.txt') -RedirectStandardError (Join-Path $run 'err.txt')
           Get-Content (Join-Path $run 'out.txt')
           Get-Content (Join-Path $run 'err.txt')
-          if ((Get-Content (Join-Path $run 'out.txt') -Raw) -notmatch 'test result: ok\. (1[0-9]) passed') { throw "the suite did not pass as $user" }
+          $all = (Get-Content (Join-Path $run 'out.txt') -Raw) + (Get-Content (Join-Path $run 'err.txt') -Raw)
+          if ($all -match 'skipping:') { throw "a case was skipped as $user" }
+          if ((Get-Content (Join-Path $run 'out.txt') -Raw) -notmatch 'test result: ok\. ([0-9]+) passed; 0 failed') { throw "the suite did not pass as $user" }
           if ($p.ExitCode -ne 0) { throw "suite exit $($p.ExitCode) as $user" }
 
   # L2-WP09: the OS sandbox suites (agent-shell tests/sandbox.rs and tests/agent_sandbox.rs) run
