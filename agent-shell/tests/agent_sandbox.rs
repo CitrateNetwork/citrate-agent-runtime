@@ -84,6 +84,7 @@ impl Fx {
             read_roots: vec![self.p("tools")],
             deny_roots: vec![self.p("appdata")],
             cwd: self.wt(),
+            egress_port: None,
         }
     }
 }
@@ -565,6 +566,95 @@ fn agent_process_profile_denies_app_data_and_keychain() {
     s.deny_roots = vec![fx.p("appdata/wallet")];
     let (ok, out, _) = run_in(&b, &s, &format!("cat {}", sq(&vault)));
     assert!(!ok && !out.contains("wallet"), "{out}");
+}
+
+// ------------------------------------------------------------------------------------------
+// L2-WP10 (part b): the session egress relay is the only way out
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn seatbelt_profile_allows_only_the_relay_port() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let p = agent_seatbelt_profile(&s);
+    let net: Vec<&str> = p.lines().filter(|l| l.contains("network")).collect();
+    assert_eq!(
+        net,
+        vec!["(allow network-outbound (remote tcp \"localhost:47811\"))"],
+        "{p}"
+    );
+}
+
+#[test]
+fn the_summary_names_the_relay_when_there_is_one() {
+    let fx = Fx::new();
+    let b = Backend::Seatbelt {
+        exe: PathBuf::from("/usr/bin/sandbox-exec"),
+    };
+    let none = fx.spec().summary(&b);
+    assert_eq!(none.network, "denied");
+    assert!(none.summary.contains("no network;"), "{}", none.summary);
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let relay = s.summary(&b);
+    assert_eq!(relay.network, "relay");
+    assert!(
+        relay
+            .summary
+            .contains("network only through the session's egress relay")
+            && !relay.summary.contains("no network"),
+        "{}",
+        relay.summary
+    );
+}
+
+#[test]
+fn a_zero_egress_port_is_refused() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.egress_port = Some(0);
+    assert!(s.validate().is_err());
+}
+
+#[test]
+fn bwrap_refuses_an_egress_port_until_its_channel_exists() {
+    let fx = Fx::new();
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let b = Backend::Bwrap {
+        exe: PathBuf::from("/usr/bin/bwrap"),
+    };
+    let e = agent_command(&b, &s, Path::new("/bin/sh"), &[]).expect_err("refused");
+    assert!(e.contains("egress"), "{e}");
+}
+
+/// macOS: the agent reaches the relay's port on 127.0.0.1 and nothing else, loopback included.
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_cannot_reach_any_other_port() {
+    let Some(b) = live_backend() else { return };
+    let fx = Fx::new();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    other.set_nonblocking(true).expect("nonblocking");
+    let (rp, op) = (
+        relay.local_addr().expect("addr").port(),
+        other.local_addr().expect("addr").port(),
+    );
+    let mut s = fx.spec();
+    s.egress_port = Some(rp);
+    let dial = |port: u16| format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    // /bin/sh is bash on macOS, which has /dev/tcp. Controls: both ports open without a sandbox.
+    assert!(run_open(&fx.wt(), &format!("/bin/bash -c '{}'", dial(op))));
+    let _ = other.accept();
+    let (ok, _, err) = run_in(&b, &s, &format!("/bin/bash -c '{}'", dial(rp)));
+    assert!(ok, "the relay port is reachable: {err}");
+    for script in [dial(op), "exec 3<>/dev/tcp/1.1.1.1/443".to_string()] {
+        let (ok, _, _) = run_in(&b, &s, &format!("/bin/bash -c '{script}'"));
+        assert!(!ok, "refused: {script}");
+    }
+    assert!(other.accept().is_err(), "nothing reached the other port");
 }
 
 #[test]
