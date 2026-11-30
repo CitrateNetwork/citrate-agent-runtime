@@ -1232,7 +1232,7 @@ dependencies = [
 name = "citrate-agent-egress"
 version = "0.4.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "citrate-agent-guard",
  "getrandom 0.2.17",
 ]
