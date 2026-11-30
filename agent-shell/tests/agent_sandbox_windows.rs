@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use citrate_agent_shell::agent_sandbox::AgentSandboxSpec;
+use citrate_agent_shell::agent_sandbox::{AgentSandboxSpec, EgressBridge};
 use citrate_agent_shell::agent_sandbox_windows::{self as wsb, WindowsLimits};
 
 const OP: &str = "CITRATE_WSB_OP";
@@ -635,7 +635,7 @@ fn the_process_limit_holds() {
 }
 
 #[test]
-fn an_egress_port_is_refused_until_the_windows_channel_exists() {
+fn an_egress_port_without_the_sessions_pipe_is_refused() {
     if !available() {
         return;
     }
@@ -788,4 +788,60 @@ fn the_session_leaves_every_permission_as_it_found_it() {
             "{r}: {a}"
         );
     }
+}
+
+/// An installed forwarder (as under Program Files): everyone and all application packages may read
+/// and run it, and OWNER RIGHTS limits its owner to the same, so a standard member cannot change its
+/// DACL. The session must not need to: its DACL stays exactly as it was while the session runs
+/// (an elevated administrator could change it, so the property is measured, not the refusal).
+#[test]
+fn an_installed_forwarder_is_never_changed_by_a_session() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let installed = s.base.join("outside\\installed");
+    std::fs::create_dir(&installed).expect("mkdir");
+    let fwd = installed.join("forward.exe");
+    std::fs::copy(probe_exe(&s.spec), &fwd).expect("copy");
+    let set = std::process::Command::new("icacls")
+        .arg(&fwd)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-1-0:(RX)",
+            "*S-1-15-2-1:(RX)",
+            "*S-1-3-4:(RX)",
+        ])
+        .output()
+        .expect("icacls");
+    assert!(set.status.success(), "{set:?}");
+    let before = sddl(&fwd);
+    let mut spec = s.spec.clone();
+    spec.egress_port = Some(47_999);
+    spec.egress_bridge = Some(EgressBridge {
+        socket: PathBuf::from(format!(
+            r"\\.\pipe\citrate-wsb-installed-{}",
+            std::process::id()
+        )),
+        forwarder: canon(&fwd),
+    });
+    // The stand-in "forwarder" (the probe) may exit at once on the forwarder's arguments; the
+    // session, and any permission it changed, lasts until the agent is dropped.
+    let agent = wsb::spawn_agent(
+        "wsb-test",
+        &spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    )
+    .unwrap_or_else(|e| panic!("the session needs no change to an installed forwarder: {e}"));
+    assert_eq!(
+        sddl(&fwd),
+        before,
+        "the installed forwarder is untouched during the session"
+    );
+    drop(agent);
+    assert_eq!(sddl(&fwd), before, "and after it");
 }

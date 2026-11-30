@@ -39,9 +39,18 @@
 //! profile is deleted. Windows also gives the container a private profile folder of its own
 //! (its `TEMP` may point there); it is deleted with the profile.
 //!
-//! Not covered yet (later parts of L2-WP11b): the egress relay channel (a named pipe, ADR decision
-//! 3; until then the agent has no network at all), git worktree admin folders, the per-command
-//! runner on Windows (`crate::sandbox` still refuses there), and a measured standard-user account.
+//! Network: none by default. With [`AgentSandboxSpec::egress_port`] and
+//! [`AgentSandboxSpec::egress_bridge`] (the session's `\\.\pipe\` name from `agent-egress`
+//! PipeBridge, and the `citrate-egress-forward` program), the agent runs as the forwarder's child;
+//! the forwarder listens on 127.0.0.1:<port> inside the container (loopback between processes of
+//! one container works, measured) and sends every connection down the pipe to the session relay,
+//! the same `EgressProxy` and compiled allowlist as on macOS and Linux. A port without a bridge is
+//! refused. The forwarder runs from a per-session copy in the scratch HOME, so an installed
+//! forwarder's permissions are never changed (a standard member cannot change them under
+//! Program Files).
+//!
+//! Not covered yet (later parts of L2-WP11b): git worktree admin folders, and the per-command
+//! runner on Windows (`crate::sandbox` still refuses there).
 
 use crate::agent_sandbox::AgentSandboxSpec;
 use crate::sandbox::{SandboxSummary, SCRATCH_LABEL};
@@ -1347,6 +1356,25 @@ pub fn detect() -> Result<(), String> {
         .clone()
 }
 
+/// The forwarder's file name in the session's scratch HOME.
+const FORWARDER_NAME: &str = "citrate-egress-forward.exe";
+
+/// Copies `program` to `<home>\.citrate-sandbox\bin\<name>` and returns the copy. The scratch
+/// HOME belongs to the session, so nothing outside it changes.
+fn session_copy(program: &Path, home: &Path, name: &str) -> io::Result<PathBuf> {
+    if !program.is_absolute() || !program.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not an existing absolute file",
+            program.display()
+        )));
+    }
+    let dir = home.join(".citrate-sandbox").join("bin");
+    std::fs::create_dir_all(&dir)?;
+    let to = dir.join(name);
+    std::fs::copy(program, &to)?;
+    Ok(to)
+}
+
 /// Starts the agent `program args` inside the sandbox `spec` describes, with `env` added to the
 /// allowlisted environment. Refuses before anything starts if the spec fails
 /// [`AgentSandboxSpec::validate`], names a git worktree, `program` is not absolute, or any grant
@@ -1388,11 +1416,18 @@ pub fn spawn_agent_in(
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
     spec.validate()?;
-    if spec.egress_port.is_some() || spec.egress_bridge.is_some() {
-        return Err(
-            "refused: the egress relay has no channel into the Windows sandbox yet".to_string(),
-        );
-    }
+    // The relay's only way in is the session's pipe and the forwarder (`agent-egress`): a port
+    // without them would be an unchecked route, so it is refused.
+    let egress = match (spec.egress_port, &spec.egress_bridge) {
+        (None, _) => None,
+        (Some(port), Some(b)) => Some((port, b)),
+        (Some(_), None) => {
+            return Err(
+                "refused: an egress port on Windows needs the session's pipe and forwarder"
+                    .to_string(),
+            )
+        }
+    };
     if spec.git.is_some() {
         return Err(
             "refused: a git worktree's admin-folder protections are not built on Windows yet"
@@ -1410,6 +1445,16 @@ pub fn spawn_agent_in(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
+    // The forwarder runs from a copy in the session's scratch HOME (granted below with the rest
+    // of it), so an installed binary's own permissions are never changed: a member cannot change
+    // them under Program Files.
+    let forwarder = match egress {
+        Some((_, b)) => Some(
+            session_copy(&b.forwarder, &home, FORWARDER_NAME)
+                .map_err(|e| format!("refused: cannot place the egress forwarder: {e}"))?,
+        ),
+        None => None,
+    };
     // The container came from `session_container`; its journal starts before any change.
     if let Some(dir) = &limits.journal {
         c.open_journal(dir)
@@ -1458,15 +1503,28 @@ pub fn spawn_agent_in(
         ("LOCALAPPDATA".into(), local.into_os_string()),
     ];
     vars.extend(env.iter().cloned());
-    launch(
-        c,
-        &plain_path(program),
-        args,
-        &plain_path(&spec.cwd),
-        &vars,
-        limits,
-    )
-    .map_err(|e| format!("refused: the agent could not start in its sandbox: {e}"))
+    // With egress, the agent runs as the forwarder's child: the forwarder listens on
+    // 127.0.0.1:<port> inside the container and sends each connection down the pipe.
+    let (exe, argv) = match egress {
+        None => (plain_path(program), args.to_vec()),
+        Some((port, b)) => {
+            let mut a = vec![
+                "--port".to_string(),
+                port.to_string(),
+                "--pipe".to_string(),
+                b.socket.to_string_lossy().into_owned(),
+                "--".to_string(),
+                plain_path(program).to_string_lossy().into_owned(),
+            ];
+            a.extend(args.iter().cloned());
+            let Some(fwd) = &forwarder else {
+                return Err("refused: the egress forwarder was not placed".to_string());
+            };
+            (plain_path(fwd), a)
+        }
+    };
+    launch(c, &exe, &argv, &plain_path(&spec.cwd), &vars, limits)
+        .map_err(|e| format!("refused: the agent could not start in its sandbox: {e}"))
 }
 
 #[cfg(test)]

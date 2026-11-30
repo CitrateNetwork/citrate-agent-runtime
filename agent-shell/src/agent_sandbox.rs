@@ -153,6 +153,20 @@ fn is_socket(m: &std::fs::Metadata) -> bool {
     }
 }
 
+/// `\\.\pipe\<leaf>` with a leaf of letters, digits, `.`, `-` and `_` only (the names
+/// `agent-egress` PipeBridge accepts).
+fn is_session_pipe(p: &Path) -> bool {
+    p.to_str()
+        .and_then(|s| s.strip_prefix(r"\\.\pipe\"))
+        .is_some_and(|leaf| {
+            !leaf.is_empty()
+                && leaf.len() <= 200
+                && leaf
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+        })
+}
+
 fn is_canonical_existing(p: &Path) -> bool {
     p.is_absolute() && std::fs::canonicalize(p).map(|c| c == p).unwrap_or(false)
 }
@@ -245,7 +259,16 @@ impl AgentSandboxSpec {
                     .flatten()
                     .filter(|_| is_canonical_existing(p))
             };
-            if !meta(&e.socket).is_some_and(|m| is_socket(&m)) {
+            if cfg!(windows) {
+                // Windows: the channel is the session's named pipe (`agent-egress` PipeBridge),
+                // which has no file-system entry to canonicalize.
+                if !is_session_pipe(&e.socket) {
+                    return Err(format!(
+                        "refused: the egress channel {} must be a local named pipe",
+                        e.socket.display()
+                    ));
+                }
+            } else if !meta(&e.socket).is_some_and(|m| is_socket(&m)) {
                 return Err(format!(
                     "refused: the egress socket {} must be an existing, canonical socket",
                     e.socket.display()
@@ -863,6 +886,21 @@ mod tests {
             "",
         ] {
             assert!(!probe_shows_agent_user(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_local_pipe_name_is_a_session_pipe() {
+        assert!(is_session_pipe(Path::new(r"\\.\pipe\citrate-egress-1.a_b")));
+        for bad in [
+            r"\\.\pipe\",
+            r"\\srv\pipe\x",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\a b",
+            r"C:\pipe\x",
+            "/tmp/egress.sock",
+        ] {
+            assert!(!is_session_pipe(Path::new(bad)), "{bad}");
         }
     }
 
