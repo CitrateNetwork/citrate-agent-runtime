@@ -61,9 +61,9 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -357,6 +357,26 @@ impl Container {
         // SAFETY: `new_dacl` was allocated by SetEntriesInAclW.
         unsafe { LocalFree(new_dacl.cast()) };
         r
+    }
+
+    /// The container SID as an `S-1-15-2-...` string.
+    pub fn sid_string(&self) -> io::Result<String> {
+        let mut out: *mut u16 = null_mut();
+        // SAFETY: `self.sid` is a valid SID; `out` receives a LocalAlloc'd string freed below.
+        if unsafe { ConvertSidToStringSidW(self.sid, &mut out) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `out` is a NUL-terminated UTF-16 string returned by the call above.
+        let s = unsafe {
+            let mut n = 0usize;
+            while *out.add(n) != 0 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(out, n))
+        };
+        // SAFETY: `out` was allocated by ConvertSidToStringSidW.
+        unsafe { LocalFree(out.cast()) };
+        Ok(s)
     }
 
     fn names_container(&self, sid: &[u8]) -> bool {
@@ -1105,6 +1125,34 @@ pub fn spawn_agent(
     env: &[(OsString, OsString)],
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
+    spawn_agent_in(
+        session_container(session)?,
+        spec,
+        program,
+        args,
+        env,
+        limits,
+    )
+}
+
+/// A new AppContainer for `session`, before anything is granted or started in it: the caller
+/// needs its SID ([`Container::sid_string`]) for objects the agent may open, such as the egress
+/// relay's pipe. Hand it to [`spawn_agent_in`]; dropping it unused deletes the profile.
+pub fn session_container(session: &str) -> Result<Container, String> {
+    detect().map_err(|e| format!("refused: {e}"))?;
+    Container::create(&profile_name(session))
+        .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))
+}
+
+/// [`spawn_agent`] in a container made by [`session_container`].
+pub fn spawn_agent_in(
+    mut c: Container,
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+    env: &[(OsString, OsString)],
+    limits: &WindowsLimits,
+) -> Result<WindowsAgent, String> {
     spec.validate()?;
     if spec.git.is_some() {
         return Err(
@@ -1123,8 +1171,6 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
-    let mut c = Container::create(&profile_name(session))
-        .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     let apply = |c: &mut Container| -> io::Result<()> {
         let writes = spec.write_roots();
         for w in &writes {

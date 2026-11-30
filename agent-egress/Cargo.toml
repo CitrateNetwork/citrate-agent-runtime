@@ -11,3 +11,20 @@ description = "The agent sandbox's only way out (L2-WP10): a loopback HTTP CONNE
 citrate-agent-guard = { path = "../agent-guard" }
 base64 = "0.22"
 getrandom = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Same crate and version agent-shell already locks (L2-WP11b: the named-pipe bridge).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The live Windows test runs the pipe's client inside the real agent sandbox.
+citrate-agent-shell = { path = "../agent-shell" }
+tempfile = "3"

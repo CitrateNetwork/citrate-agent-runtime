@@ -149,6 +149,11 @@ jobs:
           CARGO_INCREMENTAL: 0
           CITRATE_REQUIRE_APPCONTAINER: "1"
         run: cargo test -p citrate-agent-shell --test agent_sandbox_windows --locked -- --test-threads=1 --nocapture
+      - name: cargo test (egress pipe into the Windows agent sandbox, AppContainer required)
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_APPCONTAINER: "1"
+        run: cargo test -p citrate-agent-egress --test pipe_windows --locked -- --test-threads=1 --nocapture
 
   # L2-WP09: the OS sandbox suites (agent-shell tests/sandbox.rs and tests/agent_sandbox.rs) run
   # real programs inside the sandbox, so they need the real backend: Seatbelt on macOS and
