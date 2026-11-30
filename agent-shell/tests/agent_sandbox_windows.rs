@@ -569,7 +569,17 @@ fn sddl(p: &Path) -> String {
         LocalFree(out.cast());
         LocalFree(sd);
     }
-    s.trim_end_matches('\0').to_string()
+    // SetNamedSecurityInfoW marks a DACL it writes auto-inherited (`AI`, SE_DACL_AUTO_INHERITED),
+    // a bookkeeping flag for inheritance propagation that grants and denies nothing. Every ACE
+    // and the protection flag (`P`) are compared as they are.
+    let s = s.trim_end_matches('\0');
+    match s.strip_prefix("D:") {
+        Some(rest) => {
+            let (flags, aces) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
+            format!("D:{}{aces}", flags.replace("AI", ""))
+        }
+        None => s.to_string(),
+    }
 }
 
 #[test]
