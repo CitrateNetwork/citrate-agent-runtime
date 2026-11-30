@@ -704,10 +704,11 @@ fn the_session_leaves_every_permission_as_it_found_it() {
 }
 
 /// An installed forwarder (as under Program Files): everyone and all application packages may read
-/// and run it, and nobody, its owner included, may change its permissions. A standard member cannot
-/// change such a file's DACL, so the session must not need to.
+/// and run it, and OWNER RIGHTS limits its owner to the same, so a standard member cannot change its
+/// DACL. The session must not need to: its DACL stays exactly as it was while the session runs
+/// (an elevated administrator could change it, so the property is measured, not the refusal).
 #[test]
-fn a_forwarder_whose_permissions_cannot_change_still_starts() {
+fn an_installed_forwarder_is_never_changed_by_a_session() {
     if !available() {
         return;
     }
@@ -716,29 +717,18 @@ fn a_forwarder_whose_permissions_cannot_change_still_starts() {
     std::fs::create_dir(&installed).expect("mkdir");
     let fwd = installed.join("forward.exe");
     std::fs::copy(probe_exe(&s.spec), &fwd).expect("copy");
-    let icacls = |args: &[&str]| {
-        std::process::Command::new("icacls")
-            .arg(&fwd)
-            .args(args)
-            .output()
-            .expect("icacls")
-    };
-    // Everyone (S-1-1-0) and all application packages (S-1-15-2-1) read and execute; OWNER
-    // RIGHTS (S-1-3-4) limits the owner to the same, so no one holds WRITE_DAC.
-    let set = icacls(&[
-        "/inheritance:r",
-        "/grant:r",
-        "*S-1-1-0:(RX)",
-        "*S-1-15-2-1:(RX)",
-        "*S-1-3-4:(RX)",
-    ]);
+    let set = std::process::Command::new("icacls")
+        .arg(&fwd)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-1-0:(RX)",
+            "*S-1-15-2-1:(RX)",
+            "*S-1-3-4:(RX)",
+        ])
+        .output()
+        .expect("icacls");
     assert!(set.status.success(), "{set:?}");
-    // Control: this process cannot change it either.
-    let change = icacls(&["/grant", "*S-1-5-32-545:(R)"]);
-    assert!(
-        !change.status.success(),
-        "the forwarder's permissions should be unchangeable here: {change:?}"
-    );
     let before = sddl(&fwd);
     let mut spec = s.spec.clone();
     spec.egress_port = Some(47_999);
@@ -749,6 +739,8 @@ fn a_forwarder_whose_permissions_cannot_change_still_starts() {
         )),
         forwarder: canon(&fwd),
     });
+    // The stand-in "forwarder" (the probe) may exit at once on the forwarder's arguments; the
+    // session, and any permission it changed, lasts until the agent is dropped.
     let agent = wsb::spawn_agent(
         "wsb-test",
         &spec,
@@ -758,6 +750,11 @@ fn a_forwarder_whose_permissions_cannot_change_still_starts() {
         &WindowsLimits::default(),
     )
     .unwrap_or_else(|e| panic!("the session needs no change to an installed forwarder: {e}"));
-    let _ = agent.wait_with_output(Duration::from_secs(30));
-    assert_eq!(sddl(&fwd), before, "the installed forwarder is untouched");
+    assert_eq!(
+        sddl(&fwd),
+        before,
+        "the installed forwarder is untouched during the session"
+    );
+    drop(agent);
+    assert_eq!(sddl(&fwd), before, "and after it");
 }
