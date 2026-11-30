@@ -158,7 +158,7 @@ impl CapsuleDispatch {
         let mut capsules = HashMap::new();
         let mut unverified = HashSet::new();
         let mut refused = HashMap::new();
-        let registry = bundled_key::registry();
+        let registry = bundled_key::dual_registry();
         let entries = std::fs::read_dir(dir)
             .map_err(|e| AgentError::Capsule(format!("read capsule dir {dir:?}: {e}")))?;
         for entry in entries {
