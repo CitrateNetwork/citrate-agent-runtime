@@ -348,6 +348,8 @@ pub struct ShellRunSession {
     auto_approve: Option<Arc<crate::auto_approve::AutoApproveList>>,
     /// V1: the projects where the member turned opt-in rules on.
     opt_ins: Arc<crate::auto_approve::ProjectOptIns>,
+    /// L2-WP07: the auto-approve list may release a command (the session is at HIC-1).
+    auto_allowed: bool,
     records: Option<Arc<citrate_agent_records::DecisionLog>>,
     approvals: Arc<ShellApprovals>,
     approval_timeout: Duration,
@@ -379,6 +381,7 @@ impl ShellRunSession {
             auto_runner: Arc::new(auto_runner),
             auto_approve: cfg.auto_approve.clone(),
             opt_ins: Arc::new(crate::auto_approve::ProjectOptIns::default()),
+            auto_allowed: true,
             records: None,
             approvals: Arc::new(ShellApprovals::default()),
             approval_timeout: cfg.approval_timeout,
@@ -394,6 +397,13 @@ impl ShellRunSession {
             self.auto_approve.as_deref(),
         )?);
         Ok(self)
+    }
+
+    /// L2-WP07: the session's HIC level from core's policy document. Only HIC-1 keeps the
+    /// auto-approve list; at any other level every command waits for a decision.
+    pub fn with_hic(mut self, hic: crate::hic_policy::SessionHic) -> Self {
+        self.auto_allowed = hic.sidecar_auto_approve();
+        self
     }
 
     /// HUP-S2.6: record auto-approved runs in this decision log (when configured).
@@ -413,7 +423,7 @@ impl ShellRunSession {
         ShellRunHost {
             runner: self.runner.clone(),
             auto_runner: self.auto_runner.clone(),
-            auto_approve: self.auto_approve.clone(),
+            auto_approve: self.auto_approve.clone().filter(|_| self.auto_allowed),
             opt_ins: self.opt_ins.clone(),
             records: self.records.clone(),
             approvals: self.approvals.clone(),
