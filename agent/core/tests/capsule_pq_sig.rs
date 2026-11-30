@@ -17,8 +17,7 @@ use citrate_agent_core::capsule::pq_sig::{
 use citrate_agent_core::capsule::tiers::StaticKeyRegistry;
 use citrate_agent_core::capsule::Capsule;
 use citrate_agent_core::error::AgentError;
-use citrate_pqc::sig::sign::{sign_dual, PqSigningKey};
-use citrate_pqc::sig::{DualSignature, PqSigAlg};
+use citrate_pqc::sig::{sign_dual, DualSignature, PqSigAlg, PqSigningKey};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
 

@@ -1,8 +1,19 @@
-# gitleaks config for the merge-gate secret-scan (merge-gate.yml picks this file up).
-# The default rules apply. Exceptions are test fixtures whose values are provably not credentials.
+# created: 2026-11-30 | branch: feat/v60-l9-wp18-capsule-pq-sig | author: Larry Klosowski | status: active
+# citrate-agent-runtime gitleaks config (read by the merge-gate secret-scan job when present).
+# Extends gitleaks' default rules; adds exactly one allowlist, scoped by rule, file and match.
+
 [extend]
 useDefault = true
 
+# L9-WP18: generic-api-key reads the crate name `libcrux-secrets` in a Cargo.lock dependency
+# list as a keyword ("secrets") followed by a value (the next crate name). Only that rule, only
+# Cargo.lock, and only when the matched text is the libcrux-secrets entry (with or without a
+# version) followed by another quoted crate name; any other generic-api-key hit in Cargo.lock
+# still fails. Same allowlist as citrate-cluster's (L9-WP16), widened for the versioned form.
 [[allowlists]]
-description = "core#681 deploy-claim check cases, shared byte for byte with citrate-core (both pin its sha256). Public 40204 contract addresses and model answers only; a label such as Token next to a 40-hex address matches the generic-api-key rule"
-paths = ['''^agent-sidecar/tests/fixtures/deploy_claims_cases\.json$''']
+description = "Cargo.lock: the crate name libcrux-secrets in a dependency list is not a secret"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)Cargo\.lock$''']
+regexTarget = "match"
+regexes = ['''^libcrux-secrets( [0-9][0-9A-Za-z.+-]*)?",\s*"[a-z0-9_-]+ ?[0-9A-Za-z.+-]*$''']
