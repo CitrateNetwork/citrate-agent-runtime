@@ -1,12 +1,12 @@
 //! L1-WP07a (planset v060, lanes/L1_AGENT_RUNTIME.md WP07; slices on citrate-agent-runtime #123):
 //! Hermes as an ACP agent. Every test drives the agent over the real ACP wire (an in-process
 //! duplex pipe) from the SDK's own `Client` role, with a scripted model.
+use agent_acp::{serve, BuiltSession, NewSession, SessionBuilder};
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, InitializeRequest, NewSessionRequest, PromptRequest,
     SessionNotification,
 };
 use agent_client_protocol::{ByteStreams, Client, Error};
-use agent_acp::{serve, BuiltSession, NewSession, SessionBuilder};
 use citrate_agent_loop::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,12 @@ struct Scripted {
 impl LlmClient for Scripted {
     fn complete(&self, _req: &CompletionRequest) -> Result<AssistantTurn, LlmError> {
         let mut n = self.calls.lock().unwrap();
-        let t = self.turns.get(*n).or(self.turns.last()).cloned().unwrap_or_else(|| AssistantTurn::text(""));
+        let t = self
+            .turns
+            .get(*n)
+            .or(self.turns.last())
+            .cloned()
+            .unwrap_or_else(|| AssistantTurn::text(""));
         *n += 1;
         Ok(t)
     }
@@ -53,33 +58,57 @@ impl SessionBuilder for Builder {
             annotations: Default::default(),
         };
         Ok(BuiltSession {
-            cfg: LoopConfig { model: "m".into(), system_prompt: "You are Hermes.".into(), max_steps: 8, max_tool_calls_per_step: 4, max_tokens: 256 },
+            cfg: LoopConfig {
+                model: "m".into(),
+                system_prompt: "You are Hermes.".into(),
+                max_steps: 8,
+                max_tool_calls_per_step: 4,
+                max_tokens: 256,
+            },
             opts: TurnOptions::default(),
             llm: self.llm.clone(),
-            tools: Arc::new(ToolRegistry::new(vec![spec]).with_host(HostKind::Core, Arc::new(Fixed("height 5")))),
+            tools: Arc::new(
+                ToolRegistry::new(vec![spec])
+                    .with_host(HostKind::Core, Arc::new(Fixed("height 5"))),
+            ),
         })
     }
 }
 
 fn builder(turns: Vec<AssistantTurn>) -> Arc<Builder> {
-    Arc::new(Builder { llm: Arc::new(Scripted { turns, calls: Mutex::new(0) }), seen: Mutex::new(vec![]) })
+    Arc::new(Builder {
+        llm: Arc::new(Scripted {
+            turns,
+            calls: Mutex::new(0),
+        }),
+        seen: Mutex::new(vec![]),
+    })
 }
 
 fn tool(id: &str, name: &str) -> AssistantTurn {
-    AssistantTurn::tools(vec![ToolCall { id: id.into(), name: name.into(), arguments: "{}".into() }])
+    AssistantTurn::tools(vec![ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+    }])
 }
 
 /// Runs the agent on one end of a pipe and `body` as the client on the other; returns what `body`
 /// returned and every `session/update` the client received.
 async fn with_agent<F, Fut>(b: Arc<Builder>, body: F) -> (Value, Vec<Value>)
 where
-    F: FnOnce(agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>) -> Fut + Send + 'static,
+    F: FnOnce(agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>) -> Fut
+        + Send
+        + 'static,
     Fut: std::future::Future<Output = Result<Value, Error>> + Send,
 {
     let (a, c) = tokio::io::duplex(1 << 16);
     let (ar, aw) = tokio::io::split(a);
     let (cr, cw) = tokio::io::split(c);
-    let agent = tokio::spawn(serve(b as Arc<dyn SessionBuilder>, ByteStreams::new(aw.compat_write(), ar.compat())));
+    let agent = tokio::spawn(serve(
+        b as Arc<dyn SessionBuilder>,
+        ByteStreams::new(aw.compat_write(), ar.compat()),
+    ));
     let updates = Arc::new(Mutex::new(Vec::new()));
     let (u, out) = (updates.clone(), Arc::new(Mutex::new(Value::Null)));
     let o2 = out.clone();
@@ -88,15 +117,20 @@ where
         .name("test-client")
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
-                u.lock().unwrap().push(serde_json::to_value(&n.update).map_err(Error::into_internal_error)?);
+                u.lock()
+                    .unwrap()
+                    .push(serde_json::to_value(&n.update).map_err(Error::into_internal_error)?);
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_with(ByteStreams::new(cw.compat_write(), cr.compat()), async move |cx| {
-            *o2.lock().unwrap() = body(cx).await?;
-            Ok(())
-        })
+        .connect_with(
+            ByteStreams::new(cw.compat_write(), cr.compat()),
+            async move |cx| {
+                *o2.lock().unwrap() = body(cx).await?;
+                Ok(())
+            },
+        )
         .await
         .expect("the client session ran");
     agent.abort();
@@ -105,34 +139,57 @@ where
     (v, ups)
 }
 
-async fn init_and_new(cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>) -> Result<(Value, String), Error> {
+async fn init_and_new(
+    cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+) -> Result<(Value, String), Error> {
     let init = cx
-        .send_request(cast::<InitializeRequest>(json!({"protocolVersion": 1, "clientCapabilities": {}})))
+        .send_request(cast::<InitializeRequest>(
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        ))
         .block_task()
         .await?;
     let init = serde_json::to_value(&init).map_err(Error::into_internal_error)?;
     let new = cx
-        .send_request(cast::<NewSessionRequest>(json!({"cwd": "/tmp/ws", "mcpServers": []})))
+        .send_request(cast::<NewSessionRequest>(
+            json!({"cwd": "/tmp/ws", "mcpServers": []}),
+        ))
         .block_task()
         .await?;
     Ok((init, new.session_id.to_string()))
 }
 
-async fn prompt(cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>, sid: &str, text: &str) -> Result<Value, Error> {
+async fn prompt(
+    cx: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    sid: &str,
+    text: &str,
+) -> Result<Value, Error> {
     let r = cx
-        .send_request(cast::<PromptRequest>(json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]})))
+        .send_request(cast::<PromptRequest>(
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+        ))
         .block_task()
         .await?;
-    serde_json::to_value(&r.stop_reason).map_err(Error::into_internal_error)
+    serde_json::to_value(r.stop_reason).map_err(Error::into_internal_error)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn initialize_is_keyless() {
-    let (init, _) = with_agent(builder(vec![]), |cx| async move { Ok(init_and_new(&cx).await?.0) }).await;
+    let (init, _) = with_agent(builder(vec![]), |cx| async move {
+        Ok(init_and_new(&cx).await?.0)
+    })
+    .await;
     let methods = init.get("authMethods").cloned().unwrap_or(json!([]));
-    assert_eq!(methods, json!([]), "no sign-in method: Hermes reaches models through core's proxy");
+    assert_eq!(
+        methods,
+        json!([]),
+        "no sign-in method: Hermes reaches models through core's proxy"
+    );
     // session/load is served from WP07c; until then the agent does not claim it.
-    assert_ne!(init.pointer("/agentCapabilities/loadSession"), Some(&json!(true)), "{init}");
+    assert_ne!(
+        init.pointer("/agentCapabilities/loadSession"),
+        Some(&json!(true)),
+        "{init}"
+    );
     assert_eq!(init["protocolVersion"], json!(1));
 }
 
@@ -142,15 +199,23 @@ async fn authenticate_with_key_shape_refused() {
     let k2 = key.clone();
     let (v, _) = with_agent(builder(vec![]), |cx| async move {
         init_and_new(&cx).await?;
-        let r = cx.send_request(cast::<AuthenticateRequest>(json!({"methodId": k2}))).block_task().await;
+        let r = cx
+            .send_request(cast::<AuthenticateRequest>(json!({"methodId": k2})))
+            .block_task()
+            .await;
         Ok(match r {
             Ok(_) => json!({"accepted": true}),
-            Err(e) => json!({"accepted": false, "error": serde_json::to_value(&e).unwrap_or(Value::Null)}),
+            Err(e) => {
+                json!({"accepted": false, "error": serde_json::to_value(&e).unwrap_or(Value::Null)})
+            }
         })
     })
     .await;
     assert_eq!(v["accepted"], json!(false), "{v}");
-    assert!(!v.to_string().contains(&key), "the refusal never echoes the value: {v}");
+    assert!(
+        !v.to_string().contains(&key),
+        "the refusal never echoes the value: {v}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -164,7 +229,11 @@ async fn prompt_runs_loop_with_same_step_budget() {
     })
     .await;
     assert_eq!(stop, json!("max_turn_requests"));
-    assert_eq!(*llm.calls.lock().unwrap(), 8, "the same step budget as the HTTP sessions");
+    assert_eq!(
+        *llm.calls.lock().unwrap(),
+        8,
+        "the same step budget as the HTTP sessions"
+    );
     let seen = b.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].cwd, std::path::PathBuf::from("/tmp/ws"));
@@ -172,18 +241,30 @@ async fn prompt_runs_loop_with_same_step_budget() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_calls_surface_as_acp_tool_call_updates() {
-    let b = builder(vec![tool("c1", "node_status"), AssistantTurn::text("Your node is at height 5.")]);
+    let b = builder(vec![
+        tool("c1", "node_status"),
+        AssistantTurn::text("Your node is at height 5."),
+    ]);
     let (stop, ups) = with_agent(b, |cx| async move {
         let (_, sid) = init_and_new(&cx).await?;
         prompt(&cx, &sid, "what is my height?").await
     })
     .await;
     assert_eq!(stop, json!("end_turn"));
-    let kinds: Vec<&str> = ups.iter().filter_map(|u| u["sessionUpdate"].as_str()).collect();
-    let call = ups.iter().find(|u| u["sessionUpdate"] == "tool_call").expect("a tool_call update");
+    let kinds: Vec<&str> = ups
+        .iter()
+        .filter_map(|u| u["sessionUpdate"].as_str())
+        .collect();
+    let call = ups
+        .iter()
+        .find(|u| u["sessionUpdate"] == "tool_call")
+        .expect("a tool_call update");
     assert_eq!(call["toolCallId"], "c1");
     assert_eq!(call["title"], "node_status");
-    let done = ups.iter().find(|u| u["sessionUpdate"] == "tool_call_update").expect("a tool_call_update");
+    let done = ups
+        .iter()
+        .find(|u| u["sessionUpdate"] == "tool_call_update")
+        .expect("a tool_call_update");
     assert_eq!(done["toolCallId"], "c1");
     assert_eq!(done["status"], "completed");
     assert!(done.to_string().contains("height 5"), "{done}");
@@ -194,8 +275,14 @@ async fn tool_calls_surface_as_acp_tool_call_updates() {
         .collect();
     assert_eq!(text, "Your node is at height 5.", "{kinds:?}");
     let first_call = kinds.iter().position(|k| *k == "tool_call").unwrap();
-    let first_chunk = kinds.iter().position(|k| *k == "agent_message_chunk").unwrap();
-    assert!(first_call < first_chunk, "updates arrive in loop order: {kinds:?}");
+    let first_chunk = kinds
+        .iter()
+        .position(|k| *k == "agent_message_chunk")
+        .unwrap();
+    assert!(
+        first_call < first_chunk,
+        "updates arrive in loop order: {kinds:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -231,24 +318,36 @@ async fn cancel_ends_the_turn_as_cancelled() {
     let (a, c) = tokio::io::duplex(1 << 16);
     let (ar, aw) = tokio::io::split(a);
     let (cr, cw) = tokio::io::split(c);
-    let agent = tokio::spawn(serve(Arc::new(SlowBuilder(slow.clone())) as Arc<dyn SessionBuilder>, ByteStreams::new(aw.compat_write(), ar.compat())));
+    let agent = tokio::spawn(serve(
+        Arc::new(SlowBuilder(slow.clone())) as Arc<dyn SessionBuilder>,
+        ByteStreams::new(aw.compat_write(), ar.compat()),
+    ));
     let stop = Arc::new(Mutex::new(Value::Null));
     let s2 = stop.clone();
     Client
         .v1()
         .name("test-client")
-        .connect_with(ByteStreams::new(cw.compat_write(), cr.compat()), async move |cx| {
-            let (_, sid) = init_and_new(&cx).await?;
-            let sent = cx.send_request(cast::<PromptRequest>(json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]})));
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            cx.send_notification(cast::<CancelNotification>(json!({"sessionId": sid})))?;
-            let r = sent.block_task().await?;
-            *s2.lock().unwrap() = serde_json::to_value(&r.stop_reason).map_err(Error::into_internal_error)?;
-            Ok(())
-        })
+        .connect_with(
+            ByteStreams::new(cw.compat_write(), cr.compat()),
+            async move |cx| {
+                let (_, sid) = init_and_new(&cx).await?;
+                let sent = cx.send_request(cast::<PromptRequest>(
+                    json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}),
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                cx.send_notification(cast::<CancelNotification>(json!({"sessionId": sid})))?;
+                let r = sent.block_task().await?;
+                *s2.lock().unwrap() =
+                    serde_json::to_value(r.stop_reason).map_err(Error::into_internal_error)?;
+                Ok(())
+            },
+        )
         .await
         .expect("client ran");
     agent.abort();
     assert_eq!(*stop.lock().unwrap(), json!("cancelled"));
-    assert!(*slow.0.lock().unwrap() < 8, "stopped before the step budget");
+    assert!(
+        *slow.0.lock().unwrap() < 8,
+        "stopped before the step budget"
+    );
 }
