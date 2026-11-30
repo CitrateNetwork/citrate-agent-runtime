@@ -1106,6 +1106,11 @@ pub fn spawn_agent(
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
     spec.validate()?;
+    if spec.egress_port.is_some() {
+        return Err(
+            "refused: the egress relay has no channel into the Windows sandbox yet".to_string(),
+        );
+    }
     if spec.git.is_some() {
         return Err(
             "refused: a git worktree's admin-folder protections are not built on Windows yet"
