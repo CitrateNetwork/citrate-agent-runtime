@@ -7,7 +7,8 @@
 //! sidecar (WP07b) gives ACP sessions the same loop, tools and gates as its HTTP sessions.
 //!
 //! - `initialize`: no auth methods (Hermes reaches models through Core's proxy and never takes a
-//!   key); `loadSession` is not claimed until `session/load` is served (WP07c).
+//!   key); `loadSession` only when the builder keeps histories (WP07c).
+//! - `session/load`: the builder's saved history, replayed as `session/update`, then resumed.
 //! - `authenticate`: always refused, and the refusal never carries what was sent.
 //! - `session/new`: the builder makes the session from its `cwd` and `mcpServers`.
 //! - `session/prompt`: the text blocks, joined, run one loop turn on a blocking thread; the loop's
@@ -19,11 +20,12 @@
 
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, InitializeRequest, InitializeResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionNotification,
+    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, SessionNotification,
 };
 use agent_client_protocol::{Agent, ConnectTo, Error};
 use citrate_agent_loop::{
-    run_turn_with, Event, EventSink, LlmClient, LoopConfig, Message, RunOutcome, StopFlag,
+    run_turn_with, Event, EventSink, LlmClient, LoopConfig, Message, Role, RunOutcome, StopFlag,
     ToolRegistry, TurnOptions,
 };
 use serde_json::{json, Value};
@@ -75,6 +77,60 @@ pub trait TurnRunner: Send + Sync {
 pub trait SessionBuilder: Send + Sync {
     /// `Err(reason)` refuses the session; the reason is sent to the client.
     fn build(&self, s: &NewSession) -> Result<BuiltSession, String>;
+    /// L1-WP07c: whether this builder keeps session histories. `initialize` advertises
+    /// `loadSession` only when it does.
+    fn keeps_history(&self) -> bool {
+        false
+    }
+    /// Keep session `id`'s history; called after each turn. The default keeps nothing.
+    fn save(&self, id: &str, history: &[Message]) {
+        let _ = (id, history);
+    }
+    /// Session `id`'s saved history, if this builder kept one.
+    fn load(&self, id: &str) -> Option<Vec<Message>> {
+        let _ = id;
+        None
+    }
+}
+
+/// Process-wide session counter: with the process id and start time it makes ids that differ
+/// across agents and processes, so a saved history is never loaded into another session.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+fn new_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = NEXT_SESSION.fetch_add(1, SeqCst);
+    format!("hermes-{:x}-{:x}-{n}", std::process::id(), nanos)
+}
+
+/// Add a live session unless the process already holds [`MAX_SESSIONS`]; one guard for both.
+/// A session already registered under `id` is returned instead of being replaced (two loads of
+/// one id share one session). `None`: the cap is reached.
+fn add_capped(sessions: &Sessions, id: &str, live: Arc<Live>) -> Option<Arc<Live>> {
+    let mut all = sessions_of(sessions);
+    if let Some(existing) = all.get(id) {
+        return Some(existing.clone());
+    }
+    if all.len() >= MAX_SESSIONS {
+        return None;
+    }
+    all.insert(id.to_string(), live.clone());
+    Some(live)
+}
+
+fn replay_update(m: &Message) -> Option<Value> {
+    if m.content.is_empty() {
+        return None;
+    }
+    let kind = match m.role {
+        Role::User => "user_message_chunk",
+        Role::Assistant => "agent_message_chunk",
+        _ => return None,
+    };
+    Some(json!({"sessionUpdate": kind, "content": {"type": "text", "text": m.content}}))
 }
 
 struct Live {
@@ -195,8 +251,14 @@ pub async fn serve(
     transport: impl ConnectTo<Agent> + 'static,
 ) -> Result<(), Error> {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-    let next = Arc::new(AtomicU64::new(1));
-    let (s_new, s_prompt, s_cancel) = (sessions.clone(), sessions.clone(), sessions);
+    let (s_new, s_prompt, s_cancel, s_load) = (
+        sessions.clone(),
+        sessions.clone(),
+        sessions.clone(),
+        sessions,
+    );
+    let (b_init, b_new, b_load, b_prompt) =
+        (builder.clone(), builder.clone(), builder.clone(), builder);
     Agent
         .v1()
         .name(AGENT_NAME)
@@ -208,6 +270,9 @@ pub async fn serve(
                 ))
                 .map_err(Error::into_internal_error)?;
                 resp["authMethods"] = json!([]);
+                if b_init.keeps_history() {
+                    resp["agentCapabilities"]["loadSession"] = json!(true);
+                }
                 resp["agentInfo"] =
                     json!({"name": AGENT_NAME, "version": env!("CARGO_PKG_VERSION")});
                 responder.respond(cast::<InitializeResponse>(resp)?)
@@ -233,33 +298,84 @@ pub async fn serve(
                         Error::internal_error().data(json!("too many sessions")),
                     );
                 }
-                let built = match builder.build(&ns) {
+                let built = match b_new.build(&ns) {
                     Ok(b) => b,
                     Err(why) => {
                         return responder
                             .respond_with_error(Error::internal_error().data(json!(why)))
                     }
                 };
-                let sid = format!("hermes-{}", next.fetch_add(1, SeqCst));
+                let sid = new_session_id();
                 let live = Live {
                     built,
                     history: Mutex::new(Vec::new()),
                     stop: Mutex::new(StopFlag::default()),
                     busy: AtomicBool::new(false),
                 };
-                {
-                    // The cap is checked again where the session is added, under one guard, so
-                    // two concurrent session/new calls never pass it together.
-                    let mut all = sessions_of(&s_new);
-                    if all.len() >= MAX_SESSIONS {
-                        drop(all);
-                        return responder.respond_with_error(
-                            Error::internal_error().data(json!("too many sessions")),
-                        );
-                    }
-                    all.insert(sid.clone(), Arc::new(live));
+                // The cap is checked again where the session is added, under one guard, so two
+                // concurrent session/new calls never pass it together.
+                if add_capped(&s_new, &sid, Arc::new(live)).is_none() {
+                    return responder.respond_with_error(
+                        Error::internal_error().data(json!("too many sessions")),
+                    );
                 }
                 responder.respond(cast::<NewSessionResponse>(json!({"sessionId": sid}))?)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            // L1-WP07c: resume a session from its saved history; its turns are replayed as
+            // session/update before the answer, as ACP asks.
+            async move |req: LoadSessionRequest, responder, cx| {
+                let v = serde_json::to_value(&req).map_err(Error::into_internal_error)?;
+                let sid = v["sessionId"].as_str().unwrap_or_default().to_string();
+                let existing = sessions_of(&s_load).get(&sid).cloned();
+                let live = match existing {
+                    Some(l) => l,
+                    None => {
+                        let Some(history) = b_load.load(&sid) else {
+                            return responder.respond_with_error(
+                                Error::invalid_params().data(json!("unknown session")),
+                            );
+                        };
+                        let ns = NewSession {
+                            cwd: PathBuf::from(v["cwd"].as_str().unwrap_or_default()),
+                            mcp_servers: v.get("mcpServers").cloned().unwrap_or_else(|| json!([])),
+                        };
+                        let built = match b_load.build(&ns) {
+                            Ok(b) => b,
+                            Err(why) => {
+                                return responder
+                                    .respond_with_error(Error::internal_error().data(json!(why)))
+                            }
+                        };
+                        let live = Arc::new(Live {
+                            built,
+                            history: Mutex::new(history),
+                            stop: Mutex::new(StopFlag::default()),
+                            busy: AtomicBool::new(false),
+                        });
+                        match add_capped(&s_load, &sid, live) {
+                            Some(l) => l,
+                            None => {
+                                return responder.respond_with_error(
+                                    Error::internal_error().data(json!("too many sessions")),
+                                )
+                            }
+                        }
+                    }
+                };
+                let turns = live
+                    .history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for u in turns.iter().filter_map(replay_update) {
+                    cx.send_notification(cast::<SessionNotification>(
+                        json!({"sessionId": sid, "update": u}),
+                    )?)?;
+                }
+                responder.respond(cast::<LoadSessionResponse>(json!({}))?)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -292,15 +408,16 @@ pub async fn serve(
                 *live.stop.lock().unwrap_or_else(|e| e.into_inner()) = stop.clone();
                 let sink = AcpSink {
                     cx: cx.clone(),
-                    sid,
+                    sid: sid.clone(),
                     streamed: AtomicBool::new(false),
                 };
+                let keep = b_prompt.clone();
                 cx.spawn(async move {
                     let l2 = live.clone();
                     let ran = tokio::task::spawn_blocking(move || {
                         let mut history = l2.history.lock().unwrap_or_else(|e| e.into_inner());
                         let b = &l2.built;
-                        match &b.turn {
+                        let outcome = match &b.turn {
                             Some(t) => t.run(&sink, &stop, &mut history, &text),
                             None => run_turn_with(
                                 &b.cfg,
@@ -312,7 +429,10 @@ pub async fn serve(
                                 &mut history,
                                 &text,
                             ),
-                        }
+                        };
+                        // L1-WP07c: the builder keeps the history for session/load.
+                        keep.save(&sid, &history);
+                        outcome
                     })
                     .await;
                     live.busy.store(false, SeqCst);
