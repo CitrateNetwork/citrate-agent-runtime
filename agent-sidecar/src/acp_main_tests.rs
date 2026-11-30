@@ -2,7 +2,7 @@
 //! `citrate-agent-sidecar --acp`. The ACP tests drive the sidecar's own session manager over the
 //! real ACP wire (an in-process duplex pipe) from the SDK's `Client` role, with a scripted model.
 
-use super::acp_main::{is_acp, route_from, SidecarSessions, ACP_ARG};
+use super::acp_main::{is_acp, mcp_config_from, route_from, SidecarSessions, ACP_ARG};
 use super::sessions::{self, SessionManager};
 use agent_acp::{serve, SessionBuilder};
 use agent_client_protocol::v1::schema::{
@@ -220,11 +220,39 @@ async fn an_acp_turn_runs_the_same_gates_as_an_http_turn() {
     assert_eq!(recs.len(), 1, "one metering record per turn");
 }
 
+#[test]
+fn session_mcp_servers_take_only_http_entries_with_a_valid_name() {
+    let bearer = format!("cgw_{}", "cd".repeat(32));
+    let ok = json!([{"type": "http", "name": "citrate", "url": "http://127.0.0.1:47400/mcp",
+        "headers": [{"name": "Authorization", "value": format!("Bearer {bearer}")}]}]);
+    let cfg = mcp_config_from(&ok).expect("one http server");
+    assert_eq!(cfg.servers.len(), 1);
+    assert_eq!(cfg.servers[0].name, "citrate");
+    assert_eq!(cfg.servers[0].bearer.as_deref(), Some(bearer.as_str()));
+    assert!(mcp_config_from(&json!([])).expect("none").servers.is_empty());
+    for bad in [
+        // A command the client names is never started from session/new.
+        json!([{"name": "x", "command": "/bin/sh", "args": [], "env": []}]),
+        json!([{"type": "sse", "name": "x", "url": "http://127.0.0.1:1/sse", "headers": []}]),
+        // Plain http only to loopback.
+        json!([{"type": "http", "name": "x", "url": "http://10.0.0.5/mcp", "headers": []}]),
+        // A header other than Authorization: Bearer.
+        json!([{"type": "http", "name": "x", "url": "http://127.0.0.1:1/mcp", "headers": [{"name": "Cookie", "value": "a=b"}]}]),
+        json!([{"type": "http", "name": "Bad Name", "url": "http://127.0.0.1:1/mcp", "headers": []}]),
+        json!([{"type": "http", "name": "x", "url": "http://127.0.0.1:1/mcp", "headers": []},
+               {"type": "http", "name": "x", "url": "http://127.0.0.1:2/mcp", "headers": []}]),
+    ] {
+        let err = mcp_config_from(&bad).expect_err("refused");
+        assert!(!err.contains("a=b"), "no header value in the refusal: {err}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn session_new_with_mcp_servers_is_refused_until_they_are_served() {
+async fn a_session_whose_mcp_server_is_unreachable_is_refused() {
     let (mgr, b) = sessions_with(vec![]);
     let (v, _) = with_agent(b, |cx| async move {
-        let servers = json!([{"type": "http", "name": "citrate", "url": "http://127.0.0.1:47400/mcp", "headers": []}]);
+        // Nothing listens on port 1: the session must not open without the tools it was given.
+        let servers = json!([{"type": "http", "name": "citrate", "url": "http://127.0.0.1:1/mcp", "headers": []}]);
         match open(&cx, servers).await {
             Ok(sid) => Ok(json!({"opened": sid})),
             Err(e) => Ok(json!({"refused": e.to_string()})),

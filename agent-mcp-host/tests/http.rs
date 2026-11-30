@@ -31,6 +31,8 @@ struct Seen {
     modern: Vec<ModernSeen>,
     /// Legacy initialize count.
     inits: usize,
+    /// L1-WP07d: the Authorization header of every request.
+    auth: Vec<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -185,6 +187,10 @@ async fn modern(s: Srv, headers: HeaderMap, msg: Value) -> Response {
 }
 
 async fn mcp(State(s): State<Srv>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Ok(mut seen) = s.seen.lock() {
+        let a = headers.get("authorization").and_then(|v| v.to_str().ok());
+        seen.auth.push(a.map(str::to_string));
+    }
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, "bad json").into_response();
     };
@@ -660,4 +666,30 @@ fn modern_http_cancels_by_closing_the_stream_not_by_a_notification() {
         "{:?}",
         seen.modern
     );
+}
+
+/// L1-WP07d: a server reached with a bearer (Core's MCP gateway for an ACP session) gets it on
+/// every request, the discovery probe and the legacy handshake included; a server without one
+/// gets no Authorization header; the bearer never shows in the config's Debug.
+#[test]
+fn an_http_server_bearer_rides_on_every_request_and_only_there() {
+    let bearer = format!("cgw_{}", "ab".repeat(32));
+    let (url, seen, _fx) = start(None);
+    let mut cfg = http_server("citrate", &url);
+    cfg.bearer = Some(bearer.clone());
+    assert!(!format!("{cfg:?}").contains(&bearer), "never printed");
+    let client = McpClient::connect(&cfg).expect("connect");
+    client.list_tools().expect("list");
+    client
+        .call_tool("echo", json!({"text": "x"}), &StopFlag::default())
+        .expect("call");
+    let auth = seen.lock().expect("seen").auth.clone();
+    assert!(auth.len() >= 3, "{auth:?}");
+    let want = format!("Bearer {bearer}");
+    assert!(auth.iter().all(|a| a.as_deref() == Some(want.as_str())), "{auth:?}");
+
+    let (url, seen, _fx) = start(None);
+    let client = McpClient::connect(&http_server("web", &url)).expect("connect");
+    client.list_tools().expect("list");
+    assert!(seen.lock().expect("seen").auth.iter().all(Option::is_none));
 }
