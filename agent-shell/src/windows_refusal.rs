@@ -35,8 +35,15 @@ pub const GIT_STAND_IN_NAME: &str = "git.exe";
 /// `.bat` or `.com` extension, is `git` or starts with `git-` (git's own helpers such as
 /// `git-remote-https`, and git extensions such as `git-lfs`, which run git).
 pub fn is_git_program(program: &Path) -> bool {
-    let _ = program;
-    false
+    let Some(name) = program.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(&name);
+    stem == "git" || stem.starts_with("git-")
 }
 
 /// Whether `stderr` is the output of a program that could not open the null device inside the
@@ -44,8 +51,33 @@ pub fn is_git_program(program: &Path) -> bool {
 /// `\\.\NUL`, `/dev/null`) together with an access-denied error (`Access is denied`,
 /// `Permission denied`, `os error 5`, `EACCES`, `EPERM`). Case is ignored.
 pub fn null_device_failure(stderr: &[u8]) -> bool {
-    let _ = stderr;
-    false
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("could not open '/dev/null'") {
+        return true;
+    }
+    const DENIED: &[&str] = &[
+        "access is denied",
+        "permission denied",
+        "os error 5)",
+        "eacces",
+        "eperm",
+    ];
+    text.lines()
+        .any(|line| names_null_device(line) && DENIED.iter().any(|d| line.contains(d)))
+}
+
+/// Whether a lowercased line names the null device as a path: `/dev/null`, `\\.\nul`, or `nul`
+/// quoted or standing alone (not inside a longer word such as `null` or `annul`).
+fn names_null_device(line: &str) -> bool {
+    if line.contains("/dev/null") || line.contains(r"\\.\nul") {
+        return true;
+    }
+    let b = line.as_bytes();
+    let word = |i: usize| i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_');
+    line.match_indices("nul").any(|(i, _)| {
+        let end = i + 3;
+        (i == 0 || !word(i - 1)) && !word(end)
+    })
 }
 
 /// The refusal to show in place of a finished program's standard error, when that output is a

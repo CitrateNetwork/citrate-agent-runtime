@@ -153,11 +153,15 @@ fn probe(op: &str) -> i32 {
                 Err(e) => code(e),
             }
         }
-        // Starts a child whose stdin is the null device (Rust's `Stdio::null()`).
-        ["null-stdin"] => match child("exit0").stdin(Stdio::null()).status() {
+        // Starts a child whose stdin is the null device (Rust's `Stdio::null()`); a failure to
+        // start is written to `errfile` (Rust reports it without a raw OS code, measured).
+        ["null-stdin", errfile] => match child("exit0").stdin(Stdio::null()).status() {
             Ok(s) if s.success() => 0,
             Ok(_) => 97,
-            Err(e) => code(e),
+            Err(e) => match std::fs::write(errfile, format!("{e}")) {
+                Ok(()) => 95,
+                Err(e) => code(e),
+            },
         },
         _ => 96,
     }
@@ -852,8 +856,13 @@ fn a_child_on_the_null_device_cannot_start_inside() {
     let s = Session::new();
     // Control: the same child starts with inherited (pipe) handles.
     assert_eq!(run(&s.spec, "spawn"), 0);
-    // Characterization: the container cannot open NUL, so Rust's Stdio::null() fails.
-    assert_eq!(run(&s.spec, "null-stdin"), ACCESS_DENIED);
+    // Characterization: the container cannot open NUL, so a child on Rust's Stdio::null() does
+    // not start (the spawn fails; the child never runs).
+    let errfile = s.p("wt\\null-stdin-error.txt");
+    assert_eq!(run(&s.spec, &format!("null-stdin|{errfile}")), 95);
+    let err = std::fs::read_to_string(&errfile).expect("the spawn error was recorded");
+    eprintln!("Stdio::null() inside the container: {err}");
+    assert!(!err.trim().is_empty());
 }
 
 #[test]

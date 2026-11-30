@@ -250,7 +250,7 @@ fn true_program() -> Option<&'static str> {
 fn probe() -> Result<Backend, String> {
     if cfg!(windows) {
         return Err(
-            "no OS sandbox backend is implemented for Windows (neither Seatbelt nor bubblewrap exists there)"
+            "the per-command sandbox is off on Windows in this version, so commands there are not sandboxed"
                 .to_string(),
         );
     }

@@ -1230,6 +1230,9 @@ pub fn spawn_agent(
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
     }
+    if is_git_program(program) {
+        return Err(NEEDS_GIT_OR_NULL_DEVICE.to_string());
+    }
     detect().map_err(|e| format!("refused: {e}"))?;
     let home = plain_path(&spec.scratch_home);
     let roaming = home.join("AppData").join("Roaming");
@@ -1238,7 +1241,13 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
-    let stand_in: Option<PathBuf> = None;
+    let stand_in = match &limits.refusal_shim {
+        Some(shim) => Some(
+            git_stand_in(shim, &home)
+                .map_err(|e| format!("refused: cannot place the git stand-in: {e}"))?,
+        ),
+        None => None,
+    };
     let mut c = Container::create(&profile_name(session))
         .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     let apply = |c: &mut Container| -> io::Result<()> {
