@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use citrate_agent_guard::net::is_public_ip;
 
+#[cfg(unix)]
+pub mod bridge;
+
 /// The hosts a sandboxed agent may reach (port 443 only): package registries (npm, PyPI and its
 /// file host, crates.io with its index and static hosts, the Go module proxy and its checksum
 /// database), GitHub (web, API, codeload, raw and release asset hosts), the Solidity compiler
