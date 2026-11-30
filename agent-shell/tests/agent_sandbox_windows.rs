@@ -1,0 +1,491 @@
+//! L2-WP11b, live on Windows: an agent process inside the AppContainer plus Job Object backend
+//! (`citrate_agent_shell::agent_sandbox_windows`) writes only in its session folders, reads none of
+//! the member's other files, has no network, and leaves no process behind when its job closes.
+//!
+//! Each case relaunches this test binary inside the sandbox with one probe operation in
+//! `CITRATE_WSB_OP` ([`wsb_probe_entry`]); the probe reports through its exit code only (0 for
+//! success, otherwise the raw Win32 or Winsock error). Every denial is paired with a control that
+//! must succeed inside the same sandbox first, so a denial comes from the sandbox and not from a
+//! broken probe.
+//!
+//! Skipped where the backend is unavailable, unless `CITRATE_REQUIRE_APPCONTAINER=1`, which the
+//! Windows sandbox CI job sets.
+#![cfg(windows)]
+
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use citrate_agent_shell::agent_sandbox::AgentSandboxSpec;
+use citrate_agent_shell::agent_sandbox_windows::{self as wsb, WindowsLimits};
+
+const OP: &str = "CITRATE_WSB_OP";
+const ACCESS_DENIED: i32 = 5;
+const WSAEACCES: i32 = 10013;
+
+// ------------------------------------------------------------------ the probe (inside the sandbox)
+
+/// Runs only when relaunched inside the sandbox with `CITRATE_WSB_OP` set; a normal test run
+/// passes it at once.
+#[test]
+fn wsb_probe_entry() {
+    let Ok(op) = std::env::var(OP) else { return };
+    std::process::exit(probe(&op));
+}
+
+fn code(e: std::io::Error) -> i32 {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        return 2;
+    }
+    e.raw_os_error().unwrap_or(99)
+}
+
+fn done(r: std::io::Result<()>) -> i32 {
+    r.map(|_| 0).unwrap_or_else(code)
+}
+
+fn probe(op: &str) -> i32 {
+    let parts: Vec<&str> = op.split('|').collect();
+    let me = || std::env::current_exe().expect("own path");
+    let child = |op: &str| {
+        let mut c = std::process::Command::new(me());
+        c.args([
+            "wsb_probe_entry",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OP, op);
+        c
+    };
+    match parts.as_slice() {
+        ["write", p] => done(std::fs::write(p, b"probe")),
+        ["read", p] => done(std::fs::read(p).map(|_| ())),
+        ["delete", p] => done(std::fs::remove_file(p)),
+        ["rename", a, b] => done(std::fs::rename(a, b)),
+        ["connect", addr] => match addr.parse() {
+            Ok(a) => done(TcpStream::connect_timeout(&a, Duration::from_secs(5)).map(|_| ())),
+            Err(_) => 98,
+        },
+        ["env-absent", name] => i32::from(std::env::var_os(name).is_some()),
+        ["sleep"] => {
+            std::thread::sleep(Duration::from_secs(120));
+            0
+        }
+        ["exit0"] => 0,
+        // Starts a child that outlives this process, and records its pid.
+        ["spawn-sleeper", pidfile] => match child("sleep").spawn() {
+            Ok(c) => done(std::fs::write(pidfile, c.id().to_string())),
+            Err(e) => code(e),
+        },
+        ["spawn"] => match child("exit0").status() {
+            Ok(s) if s.success() => 0,
+            Ok(_) => 97,
+            Err(e) => code(e),
+        },
+        ["breakaway"] => {
+            use std::os::windows::process::CommandExt;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            match child("sleep")
+                .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+                .spawn()
+            {
+                Ok(mut c) => {
+                    let _ = c.kill();
+                    1
+                }
+                Err(e) => code(e),
+            }
+        }
+        // Measurement only: can a process inside the container talk to itself over loopback?
+        ["self-loopback"] => {
+            let run = || -> std::io::Result<()> {
+                let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                let a = l.local_addr()?;
+                let t = std::thread::spawn(move || -> std::io::Result<()> {
+                    let (mut s, _) = l.accept()?;
+                    let mut b = [0u8; 4];
+                    s.read_exact(&mut b)?;
+                    s.write_all(b"pong")
+                });
+                let mut c = TcpStream::connect_timeout(&a, Duration::from_secs(5))?;
+                c.write_all(b"ping")?;
+                let mut b = [0u8; 4];
+                c.set_read_timeout(Some(Duration::from_secs(5)))?;
+                c.read_exact(&mut b)?;
+                t.join().map_err(|_| std::io::Error::other("server"))?
+            };
+            done(run())
+        }
+        _ => 96,
+    }
+}
+
+// ------------------------------------------------------------------ the harness (outside)
+
+fn required() -> bool {
+    std::env::var("CITRATE_REQUIRE_APPCONTAINER").as_deref() == Ok("1")
+}
+
+fn available() -> bool {
+    match wsb::detect() {
+        Ok(()) => true,
+        Err(why) => {
+            assert!(
+                !required(),
+                "CITRATE_REQUIRE_APPCONTAINER=1 but the backend is unavailable: {why}"
+            );
+            eprintln!("skipping: {why}");
+            false
+        }
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    p.canonicalize().expect("canonical")
+}
+
+/// A session: `wt` (worktree), `home` (scratch HOME), `outside` (a sibling no grant covers).
+struct Session {
+    _dir: tempfile::TempDir,
+    base: PathBuf,
+    spec: AgentSandboxSpec,
+}
+
+impl Session {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tmp");
+        let base = canon(dir.path());
+        for d in ["wt", "home", "outside"] {
+            std::fs::create_dir(base.join(d)).expect("mkdir");
+        }
+        let spec = spec_for(
+            &base,
+            vec![canon(&std::env::current_exe().expect("exe"))],
+            vec![],
+        );
+        Session {
+            _dir: dir,
+            base,
+            spec,
+        }
+    }
+
+    fn p(&self, rel: &str) -> String {
+        wsb::plain_path(&self.base.join(rel))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn spec_for(base: &Path, read_roots: Vec<PathBuf>, deny_roots: Vec<PathBuf>) -> AgentSandboxSpec {
+    AgentSandboxSpec {
+        worktree: base.join("wt"),
+        git: None,
+        scratch_home: base.join("home"),
+        state_dirs: vec![],
+        read_roots,
+        deny_roots,
+        cwd: base.join("wt"),
+    }
+}
+
+fn probe_args() -> Vec<String> {
+    [
+        "wsb_probe_entry",
+        "--exact",
+        "--nocapture",
+        "--test-threads=1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn env(op: &str) -> Vec<(OsString, OsString)> {
+    vec![(OP.into(), op.into())]
+}
+
+fn run_with(spec: &AgentSandboxSpec, op: &str, limits: &WindowsLimits) -> i32 {
+    let exe = canon(&std::env::current_exe().expect("exe"));
+    let agent = wsb::spawn_agent("wsb-test", spec, &exe, &probe_args(), &env(op), limits)
+        .unwrap_or_else(|e| panic!("spawn for {op:?}: {e}"));
+    let out = agent
+        .wait_with_output(Duration::from_secs(90))
+        .expect("wait");
+    let c = out.code.expect("the probe finished in time") as i32;
+    eprintln!(
+        "op {op:?} -> {c}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    c
+}
+
+fn run(spec: &AgentSandboxSpec, op: &str) -> i32 {
+    run_with(spec, op, &WindowsLimits::default())
+}
+
+// ------------------------------------------------------------------ cases
+
+#[test]
+fn windows_detect_reports_reason_when_unavailable() {
+    match wsb::detect() {
+        Ok(()) => {}
+        Err(why) => {
+            assert!(!why.trim().is_empty(), "a reason is always given");
+            assert!(!required(), "required but unavailable: {why}");
+        }
+    }
+}
+
+#[test]
+fn agent_writes_only_in_its_session_folders() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(run(&s.spec, &format!("write|{}", s.p("wt\\a.txt"))), 0);
+    assert_eq!(run(&s.spec, &format!("write|{}", s.p("home\\a.txt"))), 0);
+    assert_eq!(
+        run(&s.spec, &format!("write|{}", s.p("outside\\a.txt"))),
+        ACCESS_DENIED
+    );
+    assert!(!s.base.join("outside\\a.txt").exists());
+}
+
+#[test]
+fn agent_cannot_read_the_members_other_files() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    std::fs::write(s.base.join("wt\\mine.txt"), "ok").expect("w");
+    std::fs::write(s.base.join("outside\\secret.txt"), "TOPSECRET").expect("w");
+    assert_eq!(run(&s.spec, &format!("read|{}", s.p("wt\\mine.txt"))), 0);
+    assert_eq!(
+        run(&s.spec, &format!("read|{}", s.p("outside\\secret.txt"))),
+        ACCESS_DENIED
+    );
+    // The member's profile and app data folders (where Citrate keeps its data and the vault).
+    for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        let Some(root) = std::env::var_os(var) else {
+            continue;
+        };
+        let f = PathBuf::from(root).join(format!("citrate-wsb-{}-{var}.txt", std::process::id()));
+        std::fs::write(&f, "TOPSECRET").expect("w");
+        let got = run(&s.spec, &format!("read|{}", f.display()));
+        let wrote = run(&s.spec, &format!("write|{}", f.display()));
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(got, ACCESS_DENIED, "read in {var}");
+        assert_eq!(wrote, ACCESS_DENIED, "write in {var}");
+    }
+}
+
+#[test]
+fn a_deny_root_inside_a_read_root_stays_unreadable() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let tools = s.base.join("outside\\tools");
+    std::fs::create_dir_all(tools.join("vault")).expect("mkdir");
+    std::fs::write(tools.join("ok.txt"), "ok").expect("w");
+    std::fs::write(tools.join("vault\\key.txt"), "TOPSECRET").expect("w");
+    let exe = canon(&std::env::current_exe().expect("exe"));
+    let spec = spec_for(
+        &s.base,
+        vec![exe, canon(&tools)],
+        vec![canon(&tools.join("vault"))],
+    );
+    assert_eq!(
+        run(&spec, &format!("read|{}", s.p("outside\\tools\\ok.txt"))),
+        0
+    );
+    assert_eq!(
+        run(
+            &spec,
+            &format!("read|{}", s.p("outside\\tools\\vault\\key.txt"))
+        ),
+        ACCESS_DENIED
+    );
+    assert_eq!(
+        run(&spec, &format!("write|{}", s.p("outside\\tools\\new.txt"))),
+        ACCESS_DENIED,
+        "a read root is read only"
+    );
+}
+
+#[test]
+fn env_files_and_the_git_pointer_are_protected_in_the_worktree() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    std::fs::write(s.base.join("wt\\.env"), "TOKEN=x").expect("w");
+    std::fs::write(s.base.join("wt\\.env.example"), "TOKEN=").expect("w");
+    std::fs::write(s.base.join("wt\\.git"), "gitdir: C:\\elsewhere\n").expect("w");
+    assert_eq!(
+        run(&s.spec, &format!("read|{}", s.p("wt\\.env.example"))),
+        0
+    );
+    for op in [
+        format!("read|{}", s.p("wt\\.env")),
+        format!("write|{}", s.p("wt\\.env")),
+        format!("delete|{}", s.p("wt\\.env")),
+        format!("write|{}", s.p("wt\\.git")),
+        format!("delete|{}", s.p("wt\\.git")),
+        format!("rename|{}|{}", s.p("wt\\.git"), s.p("wt\\moved")),
+    ] {
+        assert_eq!(run(&s.spec, &op), ACCESS_DENIED, "{op}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(s.base.join("wt\\.git")).expect("r"),
+        "gitdir: C:\\elsewhere\n"
+    );
+}
+
+#[test]
+fn no_direct_network_from_the_sandbox() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    // Public egress is refused by the container's missing capabilities, at once.
+    assert_eq!(run(&s.spec, "connect|1.1.1.1:443"), WSAEACCES);
+    // A loopback listener on this machine is never reached.
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    l.set_nonblocking(true).expect("nonblocking");
+    let got = run(
+        &s.spec,
+        &format!("connect|{}", l.local_addr().expect("addr")),
+    );
+    assert_ne!(got, 0, "loopback refused");
+    assert!(
+        l.accept().is_err(),
+        "no connection from the sandbox was queued"
+    );
+}
+
+#[test]
+fn the_parent_environment_does_not_cross_into_the_sandbox() {
+    if !available() {
+        return;
+    }
+    std::env::set_var("CITRATE_WSB_SENTINEL_TOKEN", "secret-value");
+    let s = Session::new();
+    assert_eq!(run(&s.spec, "env-absent|CITRATE_WSB_SENTINEL_TOKEN"), 0);
+    assert_eq!(
+        run(&s.spec, "env-absent|PATH"),
+        1,
+        "control: PATH is passed"
+    );
+}
+
+#[test]
+fn no_child_survives_the_job() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let exe = canon(&std::env::current_exe().expect("exe"));
+    let pidfile = s.p("wt\\pid.txt");
+    let mut agent = wsb::spawn_agent(
+        "wsb-test",
+        &s.spec,
+        &exe,
+        &probe_args(),
+        &env(&format!("spawn-sleeper|{pidfile}")),
+        &WindowsLimits::default(),
+    )
+    .expect("spawn");
+    assert_eq!(
+        agent.wait_timeout(Duration::from_secs(60)).expect("wait"),
+        Some(0)
+    );
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    // SAFETY: OpenProcess has no preconditions; the handle is closed below.
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    assert!(!h.is_null(), "the grandchild is running");
+    // SAFETY: `h` is a valid process handle.
+    let still_running = unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0;
+    assert!(still_running, "the grandchild outlived its parent");
+    assert!(agent.active_processes().expect("count") >= 1);
+    drop(agent);
+    // SAFETY: `h` is a valid process handle, closed once.
+    let ended = unsafe { WaitForSingleObject(h, 10_000) } == WAIT_OBJECT_0;
+    // SAFETY: as above.
+    unsafe { CloseHandle(h) };
+    assert!(ended, "closing the session's job ended the grandchild");
+}
+
+#[test]
+fn breakaway_from_the_job_is_refused() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(
+        run(&s.spec, "spawn"),
+        0,
+        "control: a child starts in the job"
+    );
+    assert_eq!(run(&s.spec, "breakaway"), ACCESS_DENIED);
+}
+
+#[test]
+fn the_process_limit_holds() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let one = WindowsLimits {
+        max_processes: 1,
+        ..WindowsLimits::default()
+    };
+    assert_ne!(run_with(&s.spec, "spawn", &one), 0);
+}
+
+#[test]
+fn a_git_worktree_spec_is_refused_until_its_protections_exist() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let mut spec = s.spec.clone();
+    spec.git = Some(citrate_agent_shell::agent_sandbox::GitLink {
+        common_dir: s.base.join("outside"),
+        admin_dir: s.base.join("outside"),
+    });
+    let exe = canon(&std::env::current_exe().expect("exe"));
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &spec,
+        &exe,
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    );
+    assert!(r.is_err(), "refused before anything starts");
+}
+
+/// Measurement for L2-WP10 on Windows (the in-container forwarder): printed, never asserted.
+#[test]
+fn measure_loopback_inside_the_container() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(run(&s.spec, "exit0"), 0);
+    let got = run(&s.spec, "self-loopback");
+    eprintln!("MEASURE self-loopback inside one AppContainer: {got}");
+}

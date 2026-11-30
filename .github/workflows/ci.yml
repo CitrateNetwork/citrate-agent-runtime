@@ -123,6 +123,33 @@ jobs:
           CITRATE_WSB_MEASURE: "1"
         run: cargo test -p citrate-windows-sandbox-spike --locked -- --nocapture --test-threads=1
 
+  # L2-WP11b: the Windows agent sandbox (AppContainer plus Job Object) runs real escape attempts
+  # from inside the sandbox: writes outside the session folders, reads of the member's files,
+  # direct network, and a child process outliving the job. CITRATE_REQUIRE_APPCONTAINER=1 turns
+  # an unavailable backend into a failure instead of a skip. Both hosted Windows images.
+  sandbox-windows:
+    name: Windows agent sandbox (${{ matrix.os }}, escape tests)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: cargo test (agent sandbox on Windows, AppContainer required)
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_APPCONTAINER: "1"
+        run: cargo test -p citrate-agent-shell --test agent_sandbox_windows --locked -- --test-threads=1 --nocapture
+
   # L2-WP09: the OS sandbox suites (agent-shell tests/sandbox.rs and tests/agent_sandbox.rs) run
   # real programs inside the sandbox, so they need the real backend: Seatbelt on macOS and
   # bubblewrap on Linux. CITRATE_REQUIRE_BWRAP=1 turns a missing or broken bwrap into a failure
