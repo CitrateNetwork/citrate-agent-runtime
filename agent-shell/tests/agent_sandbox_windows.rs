@@ -192,6 +192,7 @@ fn spec_for(base: &Path, read_roots: Vec<PathBuf>, deny_roots: Vec<PathBuf>) -> 
         read_roots,
         deny_roots,
         cwd: base.join("wt"),
+        egress_port: None,
     }
 }
 
@@ -460,6 +461,28 @@ fn the_process_limit_holds() {
         ..WindowsLimits::default()
     };
     assert_ne!(run_with(&s.spec, "spawn", &one), 0);
+}
+
+#[test]
+fn an_egress_port_is_refused_until_the_windows_channel_exists() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let mut spec = s.spec.clone();
+    spec.egress_port = Some(47813);
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    );
+    assert!(
+        r.is_err(),
+        "fail closed: no network rather than an unchecked route"
+    );
 }
 
 #[test]
