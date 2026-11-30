@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+#[path = "../../agent-mcp-host/fixtures/logic.rs"]
+mod fixture_logic;
+
 const TOKEN: &str = "cmp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn cast<T: serde::de::DeserializeOwned>(v: Value) -> T {
@@ -289,4 +292,98 @@ async fn sessions_stop_at_the_sidecar_table_size() {
         "never evicts a live ACP session"
     );
     assert_eq!(mgr.count(), sessions::MAX_SESSIONS);
+}
+
+/// A real streamable-HTTP MCP server (the agent-mcp-host fixture) that records the Authorization
+/// header of every request. Returns its URL and the record.
+fn start_recording_mcp_server() -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    use axum::response::IntoResponse;
+    type Fx = Arc<Mutex<fixture_logic::Fixture>>;
+    type Seen = Arc<Mutex<Vec<Option<String>>>>;
+    async fn endpoint(
+        axum::extract::State((fx, seen)): axum::extract::State<(Fx, Seen)>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+        seen.lock().unwrap().push(auth);
+        let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        };
+        let is_init = msg["method"] == "initialize";
+        let out = fx.lock().unwrap().handle(&msg).into_iter().next();
+        match out {
+            Some(fixture_logic::Out::Msg(v)) => {
+                let mut r = ([("content-type", "application/json")], v.to_string()).into_response();
+                if is_init {
+                    r.headers_mut().insert("mcp-session-id", "acp-fx".parse().unwrap());
+                }
+                r
+            }
+            Some(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            None => axum::http::StatusCode::ACCEPTED.into_response(),
+        }
+    }
+    let fx: Fx = Arc::new(Mutex::new(fixture_logic::Fixture::new(None, false)));
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let state = (fx, seen.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let _ = tx.send(l.local_addr().expect("addr"));
+            let app = axum::Router::new()
+                .route("/mcp", axum::routing::post(endpoint))
+                .with_state(state);
+            let _ = axum::serve(l, app).await;
+        });
+    });
+    (format!("http://{}/mcp", rx.recv().expect("addr")), seen)
+}
+
+/// Reviewer-H on #131: the session's own MCP host must be on the CALL path (registry_for) and in
+/// its taint, not only in what is offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acp_session_calls_its_own_mcp_server_with_its_bearer() {
+    let (url, seen) = start_recording_mcp_server();
+    let bearer = format!("cgw_{}", "ef".repeat(32));
+    let call = AssistantTurn::tools(vec![citrate_agent_loop::ToolCall {
+        id: "c1".into(),
+        name: "mcp__citrate__echo".into(),
+        arguments: json!({"text": "from acp"}).to_string(),
+    }]);
+    let (mgr, b) = sessions_with(vec![call, AssistantTurn::text("done")]);
+    let servers = json!([{"type": "http", "name": "citrate", "url": url,
+        "headers": [{"name": "Authorization", "value": format!("Bearer {bearer}")}]}]);
+    let (stop, ups) = with_agent(b, |cx| async move {
+        let sid = open(&cx, servers).await?;
+        let r = cx
+            .send_request(cast::<PromptRequest>(
+                json!({"sessionId": sid, "prompt": [{"type": "text", "text": "echo it"}]}),
+            ))
+            .block_task()
+            .await?;
+        serde_json::to_value(r.stop_reason).map_err(Error::into_internal_error)
+    })
+    .await;
+    assert_eq!(stop, json!("end_turn"));
+    let result = ups
+        .iter()
+        .find(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "c1")
+        .unwrap_or_else(|| panic!("a tool_call_update for c1: {ups:?}"));
+    assert_eq!(result["status"], json!("completed"), "{result}");
+    assert!(result.to_string().contains("echo: from acp"), "the server's answer: {result}");
+    let auth = seen.lock().unwrap().clone();
+    let want = format!("Bearer {bearer}");
+    assert!(auth.len() >= 3, "handshake, list and call: {auth:?}");
+    assert!(auth.iter().all(|a| a.as_deref() == Some(want.as_str())), "{auth:?}");
+    // MCP output is untrusted: the sidecar session is tainted by that server's tool.
+    let id = mgr.list().first().map(|s| s.id.clone()).expect("one sidecar session");
+    let sources = mgr.get(&id).expect("session").taint().sources().expect("readable");
+    assert!(sources.iter().any(|s| s.contains("citrate")), "{sources:?}");
 }
