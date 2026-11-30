@@ -908,7 +908,25 @@ fn my_sids_include(sid: PSID) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Refuses a journal folder a session could reach: relative, missing, a link, or equal to, inside
+/// `p` with its longest existing prefix resolved (links and case) and the rest appended.
+fn resolved_prefix(p: &Path) -> PathBuf {
+    let mut rest: Vec<&OsStr> = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return rest.iter().rev().fold(c, |acc, part| acc.join(part));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Refuses a journal folder a session could reach: relative, a link, or equal to, inside
 /// or holding any folder the session may write or read (its write roots, which include the scratch
 /// HOME and state folders, and its read roots). Recovery trusts what it finds there.
 fn check_journal_dir(spec: &AgentSandboxSpec, dir: &Path) -> Result<(), String> {
@@ -921,15 +939,15 @@ fn check_journal_dir(spec: &AgentSandboxSpec, dir: &Path) -> Result<(), String> 
     if !dir.is_absolute() {
         return refuse("is relative");
     }
+    // It may not exist yet (the first session makes it): compare its longest existing prefix,
+    // resolved, plus the rest.
     match is_reparse_point(dir) {
         Ok(false) => {}
         Ok(true) => return refuse("is a link"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return refuse(&format!("is unavailable: {e}")),
     }
-    let d = match std::fs::canonicalize(dir) {
-        Ok(d) => d,
-        Err(e) => return refuse(&format!("is unavailable: {e}")),
-    };
+    let d = resolved_prefix(dir);
     let reach = spec
         .write_roots()
         .into_iter()
