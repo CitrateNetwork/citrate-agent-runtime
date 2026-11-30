@@ -81,16 +81,23 @@ jobs:
           echo "TLA_JAR=$jar" >> "$GITHUB_ENV"
           echo "JAVA=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
 
+      # The runner's --self-test discovers core's own specs (SidecarSupervisor), so it runs in core's
+      # CI, not here. This copy must be core's file byte for byte (src-tauri/formal at LQ-WP09); checked before it is placed.
+      - name: The runner and the lint are core's LQ-WP09 files, byte for byte
+        working-directory: scripts/tla
+        env:
+          TLC_EXPECT_SHA256: 5e7c3827a4640ee9d595ab5abee18426d128944fb9092162f4db4ef288f55996
+          FRAME_LINT_SHA256: b186bfa58add0b45e7be98d9778d898b9f579cf1b893d19f07eb24171989370d
+        run: |
+          set -euo pipefail
+          echo "${TLC_EXPECT_SHA256}  tlc_expect.py" | sha256sum -c -
+          echo "${FRAME_LINT_SHA256}  tla_frame_lint.py" | sha256sum -c -
+
       - name: Place the runner next to the specs (one source in scripts/tla/)
         run: |
           set -euo pipefail
           cp scripts/tla/tlc_expect.py scripts/tla/tla_frame_lint.py "$FORMAL_DIR/"
 
-      - name: Self-tests (verdict parser, coverage parser, spec discovery, frame lint)
-        run: |
-          set -euo pipefail
-          cd "$FORMAL_DIR"
-          python3 tlc_expect.py --self-test
 
       - name: Frame lint (every module)
         run: |
