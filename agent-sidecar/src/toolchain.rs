@@ -4,8 +4,8 @@
 //!
 //! | tool           | program | fixed argv                                                       | verdict                    |
 //! |----------------|---------|------------------------------------------------------------------|----------------------------|
-//! | `forge_build`  | forge   | `build --force`                                                  | built, a contract has bytecode |
-//! | `forge_test`   | forge   | `test --json [--match-test T] [--match-contract C]`              | all tests pass             |
+//! | `forge_build`  | forge   | `build --force --out out`                                        | built, a contract has bytecode |
+//! | `forge_test`   | forge   | `test --json --force --out out [--match-test T] [--match-contract C]` | all tests pass        |
 //! | `slither_scan` | slither | `. --sarif - --exclude-dependencies --disable-color --compile-force-framework foundry` | no finding ≥ `fail_on` |
 //! | `aderyn_scan`  | aderyn  | `. --output aderyn-report.sarif --stdout --skip-update-check`    | no finding ≥ `fail_on`     |
 //! | `medusa_fuzz`  | medusa  | `fuzz --no-color --test-limit N --timeout S`                     | no failed property/assert  |
@@ -583,11 +583,11 @@ struct RunContext<'a> {
 fn plan_call(tool: &str, args: &Args, project: &Path) -> Result<CallPlan, String> {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     match tool {
-        // Like forge_test, always a full rebuild: an artifact planted in `out/` is never listed
-        // as this build's.
+        // Like forge_test, always a full rebuild into the pinned `out/` (see forge_test below): an
+        // artifact planted in `out/` is never listed as this build's.
         FORGE_BUILD_TOOL => Ok(CallPlan {
             program: "forge",
-            argv: s(&["build", "--force"]),
+            argv: s(&["build", "--force", "--out", "out"]),
             wall_secs: int_arg(args, "timeout_secs", DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS)?,
             threshold: Severity::High,
             test_limit: None,
@@ -597,7 +597,10 @@ fn plan_call(tool: &str, args: &Args, project: &Path) -> Result<CallPlan, String
             // forge skips an unchanged build and leaves whatever sits in `out/`, so an artifact
             // written there by hand would be recorded as built by this run and bound to the
             // deploy gate (HUP-S6.3 -> S6.4).
-            let mut argv = s(&["test", "--json", "--force"]);
+            // `--out out` (#128 review): a foundry.toml `out` in any profile would send the build
+            // elsewhere while `forge_artifacts` reads `<project>/out`, so a planted `out/` artifact
+            // would be listed as built. Pinned here, forge writes (and cleans) exactly that folder.
+            let mut argv = s(&["test", "--json", "--force", "--out", "out"]);
             if let Some(t) = filter_arg(args, "match_test")? {
                 argv.extend(["--match-test".to_string(), t]);
             }

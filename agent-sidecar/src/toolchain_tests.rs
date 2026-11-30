@@ -502,6 +502,8 @@ fn forge_test_runs_the_fixed_template_offline_and_reports_failures() {
             "test",
             "--json",
             "--force",
+            "--out",
+            "out",
             "--match-contract",
             "CounterFailTest"
         ]
@@ -533,7 +535,10 @@ fn forge_test_always_rebuilds_so_out_cannot_be_planted() {
         serde_json::json!({"project": s.proj()}),
     );
     assert_eq!(env.status, RunStatus::Completed);
-    assert_eq!(s.args_of("forge"), vec!["test", "--json", "--force"]);
+    assert_eq!(
+        s.args_of("forge"),
+        vec!["test", "--json", "--force", "--out", "out"]
+    );
 }
 
 #[test]
@@ -552,6 +557,8 @@ fn forge_test_passing_run_passes_the_verifier() {
             "test",
             "--json",
             "--force",
+            "--out",
+            "out",
             "--match-test",
             "test_Increment"
         ]
@@ -1367,7 +1374,7 @@ fn forge_build_runs_the_fixed_template_offline_and_lists_its_artifacts() {
     assert!(matches!(out, ToolOutcome::Ok(_)));
     assert_eq!(env.status, RunStatus::Completed);
     // Always a full rebuild, so an artifact planted in out/ is never taken as this build's.
-    assert_eq!(s.args_of("forge"), vec!["build", "--force"]);
+    assert_eq!(s.args_of("forge"), vec!["build", "--force", "--out", "out"]);
     assert_eq!(s.env_of("forge")[0], "true", "FOUNDRY_OFFLINE");
     let v = env.verdict.clone().unwrap();
     assert!(v.passed, "{}", v.reason);
@@ -1484,4 +1491,35 @@ fn forge_build_timeout_is_bounded_like_the_other_tools() {
         serde_json::json!({"project": s.proj(), "timeout_secs": 0}),
         "timeout_secs",
     );
+}
+
+/// #128 review (reviewer-H): a foundry.toml `out` (in any profile) would send forge's build
+/// output elsewhere while `forge_artifacts` reads `<project>/out`, so an artifact planted there
+/// would be listed as this build's. Both tools pin the output directory in the fixed argv, so
+/// forge writes (and with `--force` first cleans) exactly the folder that is read.
+#[test]
+fn forge_build_and_forge_test_pin_the_output_dir_whatever_foundry_toml_says() {
+    let s = Scratch::new();
+    s.fake("forge", Some("forge-test-pass.json"), "", 0);
+    std::fs::write(
+        s.proj().join("foundry.toml"),
+        "[profile.default]\nout = \"build\"\n[profile.ci]\nout = \"elsewhere\"\n",
+    )
+    .unwrap();
+    artifact(&s, "Fake.sol", "Fake.json", "0x6080");
+    for (tool, head) in [(FORGE_BUILD_TOOL, "build"), (FORGE_TEST_TOOL, "test")] {
+        let (_, env) = run(&s.host(), tool, serde_json::json!({"project": s.proj()}));
+        assert_ne!(env.status, RunStatus::Refused, "{tool}: {}", env.summary);
+        let argv = s.args_of("forge");
+        assert_eq!(argv[0], head, "{tool}");
+        let at = argv
+            .iter()
+            .position(|a| a == "--out")
+            .unwrap_or_else(|| panic!("{tool}: no --out in {argv:?}"));
+        assert_eq!(
+            argv.get(at + 1).map(String::as_str),
+            Some("out"),
+            "{tool}: {argv:?}"
+        );
+    }
 }
