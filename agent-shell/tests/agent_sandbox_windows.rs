@@ -79,6 +79,33 @@ fn probe(op: &str) -> i32 {
             0
         }
         ["exit0"] => 0,
+        // Outside any sandbox: opens a journaled session for the worktree under <base>, starts a
+        // sleeping agent in it, says so in <ready>, then waits to be killed mid-session.
+        ["host", base, journal, ready] => {
+            let base = PathBuf::from(base);
+            let spec = spec_for(&base, vec![base.join("bin")], vec![]);
+            let limits = WindowsLimits {
+                journal: Some(PathBuf::from(journal)),
+                ..WindowsLimits::default()
+            };
+            let exe = probe_exe(&spec);
+            let _agent = match wsb::spawn_agent(
+                "wsb-host",
+                &spec,
+                &exe,
+                &probe_args(),
+                &env("sleep"),
+                &limits,
+            ) {
+                Ok(a) => a,
+                Err(_) => return 89,
+            };
+            if std::fs::write(ready, "ready").is_err() {
+                return 88;
+            }
+            std::thread::sleep(Duration::from_secs(120));
+            0
+        }
         // Commits and touches <mb> MiB; 0 when that worked.
         ["alloc", mb] => {
             let Ok(mb) = mb.parse::<usize>() else {
@@ -471,6 +498,66 @@ fn a_linked_git_name_is_refused_not_followed() {
         before,
         sddl(&s.base.join("outside")),
         "the junction's target is left as it was"
+    );
+}
+
+#[test]
+fn a_crash_mid_session_is_undone_from_the_journal() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    std::fs::write(s.base.join("wt\\.env"), "TOKEN=x").expect("w");
+    let journal = s.base.join("journal");
+    let ready = s.base.join("ready");
+    let watched = ["wt", "wt\\.env", "home", "bin"];
+    let before: Vec<String> = watched.iter().map(|r| sddl(&s.base.join(r))).collect();
+    let mut host = std::process::Command::new(probe_exe(&s.spec))
+        .args(probe_args())
+        .env(
+            OP,
+            format!(
+                "host|{}|{}|{}",
+                s.base.display(),
+                journal.display(),
+                ready.display()
+            ),
+        )
+        .spawn()
+        .expect("host");
+    let t0 = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the host never got its session up"
+        );
+        if let Ok(Some(st)) = host.try_wait() {
+            panic!("the host ended early: {st}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A crash: nothing in the host gets to clean up.
+    host.kill().expect("kill");
+    let _ = host.wait();
+    assert_ne!(
+        sddl(&s.base.join("wt\\.env")),
+        before[1],
+        "the crash left the member's file changed"
+    );
+    assert_eq!(wsb::recover_journals(&journal).expect("recover"), 1);
+    let after: Vec<String> = watched.iter().map(|r| sddl(&s.base.join(r))).collect();
+    for ((r, b), a) in watched.iter().zip(&before).zip(&after) {
+        assert_eq!(b, a, "the DACL of {r} is back after recovery");
+    }
+    assert_eq!(
+        std::fs::read_dir(&journal).expect("journal dir").count(),
+        0,
+        "the journal is gone once undone"
+    );
+    assert_eq!(
+        wsb::recover_journals(&journal).expect("again"),
+        0,
+        "nothing left to do"
     );
 }
 
