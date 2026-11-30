@@ -1,7 +1,7 @@
 # L1-WP07a (planset v060, lanes/L1_AGENT_RUNTIME.md WP07; slices on #123): Hermes as an ACP agent.
 # agent-client-protocol is pinned exactly, the same release Citrate Core's host uses
 # (citrate-core crates/citrate-acp-host: =5.6.1, crates.io sha256 e2889673...0dda), default
-# features only. No binary reaches this library until WP07b (agent-sidecar --acp).
+# features only. `citrate-agent-sidecar --acp` (WP07b) serves it over stdio.
 [package]
 name = "citrate-agent-acp"
 version.workspace = true
