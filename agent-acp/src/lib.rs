@@ -16,7 +16,7 @@
 //!   the outcome is the stop reason (`end_turn`, `max_turn_requests`, `cancelled`) or an error.
 //! - `session/cancel`: stops the running turn before its next model call or tool run.
 //!
-//! Nothing in a shipped binary reaches this library until WP07b (`agent-sidecar --acp`).
+//! `citrate-agent-sidecar --acp` (WP07b) serves this agent over stdio.
 
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, InitializeRequest, InitializeResponse,
@@ -53,6 +53,24 @@ pub struct BuiltSession {
     pub opts: TurnOptions,
     pub llm: Arc<dyn LlmClient>,
     pub tools: Arc<ToolRegistry>,
+    /// L1-WP07b: runs each turn in place of the bare loop over the parts above. The sidecar sets
+    /// it so an ACP turn goes through the same gates as an HTTP turn (deploy guard, final-answer
+    /// claim check, metering). `None`: the turn is `run_turn_with` over `cfg`, `opts`, `llm` and
+    /// `tools`.
+    pub turn: Option<Arc<dyn TurnRunner>>,
+}
+
+/// L1-WP07b: one prompt turn of a session, run by the builder that made it.
+pub trait TurnRunner: Send + Sync {
+    /// Run one turn: append to `history`, stream events to `sink`, stop before the next model
+    /// call or tool run once `stop` is set.
+    fn run(
+        &self,
+        sink: &dyn EventSink,
+        stop: &StopFlag,
+        history: &mut Vec<Message>,
+        text: &str,
+    ) -> RunOutcome;
 }
 
 /// Makes a session's loop. The sidecar implements it from the same path as its HTTP sessions.
@@ -399,16 +417,19 @@ pub async fn serve(
                     let ran = tokio::task::spawn_blocking(move || {
                         let mut history = l2.history.lock().unwrap_or_else(|e| e.into_inner());
                         let b = &l2.built;
-                        let outcome = run_turn_with(
-                            &b.cfg,
-                            &b.opts,
-                            b.llm.as_ref(),
-                            b.tools.as_ref(),
-                            &sink,
-                            &stop,
-                            &mut history,
-                            &text,
-                        );
+                        let outcome = match &b.turn {
+                            Some(t) => t.run(&sink, &stop, &mut history, &text),
+                            None => run_turn_with(
+                                &b.cfg,
+                                &b.opts,
+                                b.llm.as_ref(),
+                                b.tools.as_ref(),
+                                &sink,
+                                &stop,
+                                &mut history,
+                                &text,
+                            ),
+                        };
                         // L1-WP07c: the builder keeps the history for session/load.
                         keep.save(&sid, &history);
                         outcome
