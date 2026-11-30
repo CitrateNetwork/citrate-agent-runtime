@@ -67,15 +67,22 @@ impl Actor {
     }
 }
 
-/// The HIC tier the event was gated at. HIC-0 (reads) is not recorded.
+/// The HIC tier the event was gated at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HicTier {
+    /// Observe: a read Core's HIC engine allowed without a prompt (only `auto_read_only`).
+    #[serde(rename = "hic-0")]
+    Hic0,
     /// Approve each: transactions, key operations, deploys, off-allowlist shell, and so on.
     #[serde(rename = "hic-1")]
     Hic1,
     /// Inside a budget granted earlier through the ceremony.
     #[serde(rename = "hic-2")]
     Hic2,
+    /// Sandboxed autonomy: inside the OS sandbox and the session worktree Core enforces (only
+    /// `auto_in_sandbox`).
+    #[serde(rename = "hic-3")]
+    Hic3,
 }
 
 /// What was decided.
@@ -84,14 +91,28 @@ pub enum HicTier {
 pub enum Decision {
     Approved,
     Denied,
-    /// Allowed without a prompt because a live HIC-2 budget covered it. Never valid for HIC-1.
+    /// Allowed without a prompt because a live HIC-2 budget covered it. Only valid for HIC-2.
     AutoWithinBudget,
+    /// A read allowed without a prompt. Only valid for HIC-0.
+    AutoReadOnly,
+    /// Allowed without a prompt inside the enforced sandbox and worktree. Only valid for HIC-3.
+    AutoInSandbox,
 }
 
 impl Decision {
     /// Whether an effect may follow this decision, so an outcome record is owed.
     pub fn expects_outcome(self) -> bool {
-        matches!(self, Decision::Approved | Decision::AutoWithinBudget)
+        !matches!(self, Decision::Denied)
+    }
+
+    /// The only tier an automatic decision is valid at; `None` for a member's own decision.
+    pub fn automatic_tier(self) -> Option<HicTier> {
+        match self {
+            Decision::Approved | Decision::Denied => None,
+            Decision::AutoReadOnly => Some(HicTier::Hic0),
+            Decision::AutoWithinBudget => Some(HicTier::Hic2),
+            Decision::AutoInSandbox => Some(HicTier::Hic3),
+        }
     }
 }
 
@@ -236,11 +257,20 @@ pub(crate) fn validate_decision(d: &DecisionEvent) -> Result<()> {
     check_len("kind", &d.kind, MAX_KIND_LEN, false)?;
     check_len("subject", &d.subject, MAX_SUBJECT_LEN, false)?;
     check_len("reason", &d.reason, MAX_REASON_LEN, true)?;
-    if d.tier == HicTier::Hic1 && d.decision == Decision::AutoWithinBudget {
-        return Err(Error::Invalid(
-            "HIC-1 events are approved each time; auto_within_budget is only valid for HIC-2"
-                .into(),
-        ));
+    match (d.decision.automatic_tier(), d.tier) {
+        (Some(want), got) if want != got => {
+            return Err(Error::Invalid(format!(
+                "{:?} is only valid at {want:?}, not {got:?}; HIC-1 events are approved each time",
+                d.decision
+            )));
+        }
+        (None, HicTier::Hic0 | HicTier::Hic3) => {
+            return Err(Error::Invalid(format!(
+                "{:?} carries only its own automatic decision, not {:?}",
+                d.tier, d.decision
+            )));
+        }
+        _ => {}
     }
     if d.evidence.len() > MAX_EVIDENCE {
         return Err(Error::Invalid(format!(

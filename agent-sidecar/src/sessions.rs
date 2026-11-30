@@ -96,8 +96,8 @@ use citrate_agent_loop::skills::{
 };
 use citrate_agent_loop::{
     run_turn_with, ContextBudget, Event, EventSink, HostKind, LlmClient, LlmSelfReviewer,
-    LoopConfig, Message, SelfReviewer, StopFlag, TaintState, ToolCall, ToolHost, ToolOutcome,
-    ToolRegistry, ToolSpec, TurnContext, TurnOptions, Workflow,
+    LoopConfig, Message, RunOutcome, SelfReviewer, SteerError, SteerInbox, StopFlag, TaintState,
+    ToolCall, ToolHost, ToolOutcome, ToolRegistry, ToolSpec, TurnContext, TurnOptions, Workflow,
 };
 
 /// US-1.3 AC2: the most tokens one recorded self-review may use.
@@ -390,6 +390,18 @@ pub struct CreateSessionReq {
     /// none (build configuration stays the member's, as before).
     #[serde(default)]
     pub project_roots: Vec<String>,
+    /// V1 (owner decision 2026-11-16): the projects where the member turned on an opt-in
+    /// auto-approve rule (`node <file>`, `npm run`, `git commit`), each with the rules turned on.
+    /// Checked against the auto-approve list; an unknown or default rule id refuses the session.
+    /// Absent = none: those commands ask everywhere.
+    #[serde(default)]
+    pub auto_approve_opt_ins: Vec<crate::auto_approve::OptInDoc>,
+    /// L2-WP07: core's session policy document ([`crate::hic_policy`]): the session's HIC
+    /// level. The sidecar's auto-approve list applies only at HIC-1; at any other level core
+    /// decides every command. Absent = HIC-1 (as before); a document the sidecar does not
+    /// understand refuses the session.
+    #[serde(default)]
+    pub hic_policy: Option<serde_json::Value>,
     /// Store daemons (citrate-core #356): the sidecar-hosted tool sets this session may use, by
     /// canonical name ([`crate::host_sets::HostSet::name`]). Present = ONLY these sets are offered
     /// and callable (deny by default; `[]` = none); every other set's tools are absent and a call
@@ -402,6 +414,66 @@ pub struct CreateSessionReq {
     /// Absent or `true` = as before.
     #[serde(default = "default_true")]
     pub prompt_snapshot: bool,
+    /// Earlier turns of a conversation the member branched in citrate-core, loaded as the
+    /// session's history before its first turn: at most [`MAX_SEED_MESSAGES`] messages of at most
+    /// [`MAX_SEED_CHARS`] characters, `user` and `assistant` only (anything else refuses the
+    /// session). Absent or empty = a fresh conversation, as before. An older sidecar refuses the
+    /// unknown key, so a client never loses the branch silently.
+    #[serde(default)]
+    pub history: Vec<SeedMessage>,
+    /// Matr0xshka on #109: the sidecar sessions `history` came from (the conversation the member
+    /// branched). A seeded session starts with their taint, read here, never claimed by the
+    /// client. Fail closed: with `history` and no `branchOf`, or a session not found or not
+    /// readable, it starts tainted. At most [`MAX_BRANCH_PARENTS`] ids. Ignored without `history`.
+    #[serde(default)]
+    pub branch_of: Vec<String>,
+}
+
+/// At most this many sessions a branch traces its earlier turns to.
+pub const MAX_BRANCH_PARENTS: usize = 16;
+/// The taint source of a branched session whose earlier turns cannot be traced to a clean session.
+pub const UNTRACED_BRANCH_TAINT_SOURCE: &str =
+    "earlier turns from a conversation whose sessions cannot be checked";
+
+/// At most this many earlier messages seed a session.
+pub const MAX_SEED_MESSAGES: usize = 40;
+/// Longest seeded message (characters).
+pub const MAX_SEED_CHARS: usize = 4_000;
+
+/// One earlier message of a branched conversation.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// The seeded history, checked: only user and assistant turns, bounded in count and length.
+pub fn seed_history(seed: &[SeedMessage]) -> Result<Vec<Message>, String> {
+    if seed.len() > MAX_SEED_MESSAGES {
+        return Err(format!(
+            "history has {} messages; at most {MAX_SEED_MESSAGES}",
+            seed.len()
+        ));
+    }
+    seed.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if m.content.chars().count() > MAX_SEED_CHARS {
+                return Err(format!("history message {i} is longer than {MAX_SEED_CHARS} characters"));
+            }
+            match m.role.as_str() {
+                "user" => Ok(Message::user(m.content.clone())),
+                "assistant" => Ok(Message {
+                    role: citrate_agent_loop::Role::Assistant,
+                    content: m.content.clone(),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }),
+                other => Err(format!("history message {i} has role {other:?}; only \"user\" and \"assistant\" are accepted")),
+            }
+        })
+        .collect()
 }
 
 fn default_true() -> bool {
@@ -569,6 +641,8 @@ pub struct Session {
     log: Mutex<EventLog>,
     notify: tokio::sync::Notify,
     pub stop: StopFlag,
+    /// #691: messages the member sends while a chat turn runs (taken at the next step boundary).
+    steer: SteerInbox,
     busy: AtomicBool,
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<ToolOutcome>>>>,
     /// HUP-S3.2: present when this session was opened with skills (it then offers `skill_load`).
@@ -620,6 +694,11 @@ pub struct Session {
     host_sets: HostSets,
     /// Store daemons: false when the sidecar adds nothing to core's system prompt.
     prompt_snapshot: bool,
+    /// core#681: what this conversation established about deploys (request ids, sent hashes,
+    /// trusted receipts, tool-returned addresses), for the final-answer check.
+    claims: Mutex<crate::deploy_claims::DeployLedger>,
+    /// core#681: where the final-answer check reads `eth_getCode`.
+    claim_reader: Arc<dyn crate::deploy_claims::CodeReader>,
     /// Test seam: runs on the emitting thread right after an event becomes visible to readers, so
     /// a test can act as a core client at the exact moment the event appears.
     #[cfg(test)]
@@ -1186,6 +1265,8 @@ pub enum SessionError {
     Invalid(String),
     /// HUP-S2.1: the session was opened without a grant document, so it has no grants to replace.
     NoGrants,
+    /// #691: no running chat turn can take a steering message now (or its queue is full).
+    NotSteerable(String),
 }
 
 /// All sessions.
@@ -1235,6 +1316,12 @@ pub struct SessionManager {
     /// US-1.3 AC2: ask the model for a self-review of every workflow step attempt and record it
     /// in the session's event log as an opinion (never part of the verdict).
     self_review: bool,
+    /// core#681: `eth_getCode` for the final-answer deploy-claim check (the configured chain RPC,
+    /// or a reader that always fails, so nothing unverified counts as code).
+    claim_reader: Arc<dyn crate::deploy_claims::CodeReader>,
+    /// core#681: the citrate-core executable; core's node MCP server runs as it, which is how
+    /// that server is told from a same-named one (`None` = no MCP result is evidence).
+    core_exe: Option<std::path::PathBuf>,
 }
 
 impl SessionManager {
@@ -1269,7 +1356,21 @@ impl SessionManager {
             default_max_steps: DEFAULT_MAX_STEPS,
             records: None,
             self_review: false,
+            claim_reader: crate::deploy_claims::reader_from_env(),
+            core_exe: crate::deploy_claims::core_exe_from_env(),
         }
+    }
+
+    /// core#681: the citrate-core executable core's node MCP server runs as (tests).
+    pub fn with_core_exe(mut self, exe: impl Into<std::path::PathBuf>) -> Self {
+        self.core_exe = Some(exe.into());
+        self
+    }
+
+    /// core#681: read `eth_getCode` for the final-answer check through `reader` (tests).
+    pub fn with_claim_reader(mut self, reader: Arc<dyn crate::deploy_claims::CodeReader>) -> Self {
+        self.claim_reader = reader;
+        self
     }
 
     /// HUP-S4.4: core's saved MCP server list (`mcp_probe::MCP_REGISTRY_ENV`).
@@ -1580,6 +1681,21 @@ impl SessionManager {
         if req.model.trim().is_empty() {
             return Err(SessionError::Invalid("model is required".into()));
         }
+        let seeded = seed_history(&req.history).map_err(SessionError::Invalid)?;
+        if req.branch_of.len() > MAX_BRANCH_PARENTS {
+            return Err(SessionError::Invalid(format!(
+                "branchOf names at most {MAX_BRANCH_PARENTS} sessions"
+            )));
+        }
+        // Read before the session table is locked below (a parent lookup takes that lock).
+        let branch_sources = if seeded.is_empty() {
+            Vec::new()
+        } else {
+            self.branch_taint_sources(&req.branch_of)
+        };
+        // L2-WP07: the session's HIC level, before anything is built.
+        let hic = crate::hic_policy::SessionHic::from_doc(req.hic_policy.as_ref())
+            .map_err(SessionError::Invalid)?;
         // Store daemons (citrate-core #356): the host tool sets this session may use.
         let host_sets =
             HostSets::from_allowlist(req.tool_sets.as_deref()).map_err(SessionError::Invalid)?;
@@ -1832,6 +1948,9 @@ impl SessionManager {
                 Some(Arc::new(
                     ShellRunSession::new(cfg, g.clone())
                         .map_err(SessionError::Invalid)?
+                        .with_opt_ins(&req.auto_approve_opt_ins)
+                        .map_err(SessionError::Invalid)?
+                        .with_hic(hic)
                         .with_records(self.records.clone()),
                 ))
             }
@@ -1952,6 +2071,8 @@ impl SessionManager {
             // US-1.4 AC1: at most TOOL_SCHEMA_CEILING schemas per request, pinned and in-use
             // tools included (or the session's own `maxToolsPerRequest`, if it asked for more).
             max_tools_total: Some(max_tools.max(TOOL_SCHEMA_CEILING)),
+            // #691: set per chat turn in `send` (workflow attempts take no steering).
+            steer: None,
         };
         // D-27: the store attaches its machine sampler and energy model to the session's sink.
         let metering = Arc::new(self.metering.sink(
@@ -1962,6 +2083,15 @@ impl SessionManager {
         ));
         // HUP-S10.3: a daemon run (`unattended`) starts tainted.
         let taint = initial_taint(req.unattended);
+        // Matr0xshka on #109: a branch carries its parents' taint (fail closed).
+        for src in &branch_sources {
+            let reason = if src == UNTRACED_BRANCH_TAINT_SOURCE {
+                "this conversation was branched from one whose sessions cannot be checked, so a change needs the member's explicit decision"
+            } else {
+                "carried over from the conversation this one was branched from"
+            };
+            taint.taint(src, reason);
+        }
         let trajectory = self.trajectories.as_ref().map(|c| {
             (
                 Arc::new(TrajectoryRecorder::new(
@@ -1985,13 +2115,14 @@ impl SessionManager {
             hic_aware: req.hic_aware,
             taint,
             llm,
-            history: Mutex::new(Vec::new()),
+            history: Mutex::new(seeded),
             log: Mutex::new(EventLog {
                 next_seq: 0,
                 events: VecDeque::new(),
             }),
             notify: tokio::sync::Notify::new(),
             stop: StopFlag::default(),
+            steer: SteerInbox::default(),
             busy: AtomicBool::new(false),
             pending: Arc::new(Mutex::new(HashMap::new())),
             skills,
@@ -2016,6 +2147,8 @@ impl SessionManager {
             unattended: req.unattended,
             host_sets,
             prompt_snapshot: req.prompt_snapshot,
+            claims: Mutex::new(crate::deploy_claims::DeployLedger::default()),
+            claim_reader: self.claim_reader.clone(),
             #[cfg(test)]
             event_hook: Mutex::new(None),
         });
@@ -2060,6 +2193,30 @@ impl SessionManager {
             .unwrap_or_default();
         let mut out: Vec<SessionSummary> = sessions.iter().map(|s| s.summary()).collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// A branched session's starting taint sources: every source of every parent session, read
+    /// here. Untraceable earlier turns (no parent named, one not found, or its taint not readable)
+    /// give [`UNTRACED_BRANCH_TAINT_SOURCE`]. Empty = every parent is live and clean.
+    fn branch_taint_sources(&self, parents: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        if parents.is_empty() {
+            out.push(UNTRACED_BRANCH_TAINT_SOURCE.to_string());
+        }
+        for id in parents {
+            let Some(p) = self.get(id) else {
+                out.push(UNTRACED_BRANCH_TAINT_SOURCE.to_string());
+                continue;
+            };
+            if !p.taint().is_tainted() {
+                continue;
+            }
+            match p.taint().sources() {
+                Some(srcs) if !srcs.is_empty() => out.extend(srcs),
+                _ => out.push(UNTRACED_BRANCH_TAINT_SOURCE.to_string()),
+            }
+        }
         out
     }
 
@@ -2259,15 +2416,26 @@ impl SessionManager {
         let s = session.clone();
         let rid = run_id.clone();
         let self_review = self.self_review;
+        let (mcp, core_exe) = (self.mcp.clone(), self.core_exe.clone());
         tokio::task::spawn_blocking(move || {
             // HUP-S7.5 (D-27): a workflow's attempts are metered like chat turns, so their verifier
             // verdicts and self-review opinions reach the daily report.
             let session_sink = SessionSink(s.clone());
-            let sink = TeeSink {
+            let tee = TeeSink {
                 observers: vec![s.metering.as_ref()],
                 last: &session_sink,
             };
             let mut history = s.history.lock().map(|h| h.clone()).unwrap_or_default();
+            // core#681: a workflow attempt's final answer gets the same deploy-claim check.
+            let sink = crate::deploy_claims::ClaimGuardSink::new(
+                &tee,
+                &s.claims,
+                s.claim_reader.as_ref(),
+                member_texts(&history, None),
+                assistant_texts(&history),
+                vec![s.cfg.system_prompt.clone()],
+                claim_origins(mcp.clone(), core_exe.clone()),
+            );
             let reviewer =
                 LlmSelfReviewer::new(s.llm.as_ref(), s.cfg.model.clone(), SELF_REVIEW_MAX_TOKENS);
             let out = run_verified_workflow_reviewed(
@@ -2286,6 +2454,7 @@ impl SessionManager {
                     None
                 },
             );
+            crate::deploy_claims::apply_corrections(&mut history, &sink.corrections());
             if let Ok(mut h) = s.history.lock() {
                 *h = history;
             }
@@ -2320,7 +2489,7 @@ impl SessionManager {
         id: &str,
         text: String,
         capsules: Option<Arc<CapsuleDispatch>>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<String, SessionError> {
         let session = self.get(id).ok_or(SessionError::NotFound)?;
         if text.trim().is_empty() {
             return Err(SessionError::Invalid("message text is empty".into()));
@@ -2332,45 +2501,97 @@ impl SessionManager {
         {
             return Err(SessionError::Busy);
         }
+        // #691: the run's id, returned to the client; a steer must name it.
+        let run_id = format!("t-{}", self.run_ids.fetch_add(1, Ordering::SeqCst) + 1);
+        session.steer.begin(&run_id);
         let registry = self.registry_for(&session, capsules);
         let s = session.clone();
+        let (mcp, core_exe) = (self.mcp.clone(), self.core_exe.clone());
         tokio::task::spawn_blocking(move || {
-            let session_sink = SessionSink(s.clone());
-            let mut observers: Vec<&dyn EventSink> = vec![s.metering.as_ref()];
-            if let Some((rec, _)) = &s.trajectory {
-                observers.push(rec.as_ref());
-            }
-            let sink = TeeSink {
-                observers,
-                last: &session_sink,
-            };
             let mut history = s.history.lock().map(|h| h.clone()).unwrap_or_default();
-            // US-6.1 AC2 / US-6.2: a deploy request while the gate blocks is answered with the
-            // refusal, the findings and the proposed fix, without a model call or any tool call.
-            match s.deploy_guard().and_then(|g| g.answer_to(&text)) {
-                Some(refusal) => answer_without_model(&sink, &mut history, &text, refusal),
-                None => {
-                    run_turn_with(
-                        &s.cfg,
-                        &s.opts,
-                        s.llm.as_ref(),
-                        &registry,
-                        &sink,
-                        &s.stop,
-                        &mut history,
-                        &text,
-                    );
-                }
-            }
+            // #691: chat turns take steering; workflow attempts (s.opts) do not.
+            let stop = s.stop.clone();
+            gated_chat_turn(
+                &s,
+                &registry,
+                claim_origins(mcp, core_exe),
+                None,
+                &stop,
+                &mut history,
+                &text,
+                true,
+            );
             if let Ok(mut h) = s.history.lock() {
                 *h = history;
             }
-            // Workflow verdicts arrive after `done`, so drain only once the turn has returned.
-            s.metering_store.append(s.metering.take_records());
             s.busy.store(false, Ordering::SeqCst);
             s.notify.notify_waiters();
         });
-        Ok(())
+        Ok(run_id)
+    }
+
+    /// L1-WP07b: the loop parts of session `id` (what `agent-acp` reports a session runs with). Its
+    /// turns run through [`Self::acp_turn`], never through these parts alone.
+    pub fn loop_parts(
+        &self,
+        id: &str,
+    ) -> Option<(LoopConfig, TurnOptions, Arc<dyn LlmClient>, ToolRegistry)> {
+        let s = self.get(id)?;
+        let registry = self.registry_for(&s, None);
+        Some((s.cfg.clone(), s.opts.clone(), s.llm.clone(), registry))
+    }
+
+    /// L1-WP07b: one ACP prompt turn of session `id`, through the same gates as [`Self::send`]
+    /// (deploy guard, final-answer deploy-claim check, metering, trajectory). `history` is the ACP
+    /// session's own; `also` sees every event the session's log sees; `stop` is the ACP turn's.
+    /// No capsule skills over ACP yet (their chain effects are approved over HTTP), and no
+    /// steering (ACP has no steer request).
+    pub fn acp_turn(
+        &self,
+        id: &str,
+        also: &dyn EventSink,
+        stop: &StopFlag,
+        history: &mut Vec<Message>,
+        text: &str,
+    ) -> RunOutcome {
+        let Some(s) = self.get(id) else {
+            return RunOutcome::Failed("this session is no longer open; start a new one".into());
+        };
+        if s.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return RunOutcome::Failed("a turn is already running in this session".into());
+        }
+        let registry = self.registry_for(&s, None);
+        let origins = claim_origins(self.mcp.clone(), self.core_exe.clone());
+        let outcome = gated_chat_turn(
+            &s,
+            &registry,
+            origins,
+            Some(also),
+            stop,
+            history,
+            text,
+            false,
+        );
+        s.busy.store(false, Ordering::SeqCst);
+        s.notify.notify_waiters();
+        outcome
+    }
+
+    /// #691: add a member message to the chat turn `run` (the id [`SessionManager::send`]
+    /// returned) running in this session, at its next step boundary. Refused with [`SessionError::NotSteerable`] when no chat turn can take it (the
+    /// session is idle, runs a workflow, or the turn has answered); the client then sends it as a
+    /// new message. Returns how many messages wait for the next step.
+    pub fn steer(&self, id: &str, run: &str, text: &str) -> Result<usize, SessionError> {
+        let s = self.get(id).ok_or(SessionError::NotFound)?;
+        s.steer.push(run, text).map_err(|e| match e {
+            SteerError::NotRunning | SteerError::Full | SteerError::WrongRun => {
+                SessionError::NotSteerable(e.to_string())
+            }
+            SteerError::Empty | SteerError::TooLong => SessionError::Invalid(e.to_string()),
+        })
     }
 
     pub fn stop(&self, id: &str) -> Result<(), SessionError> {
@@ -2406,6 +2627,106 @@ impl SessionManager {
     pub fn count(&self) -> usize {
         self.sessions.lock().map(|s| s.len()).unwrap_or(0)
     }
+}
+
+/// One chat turn of `s` with every gate it has: the deploy guard's refusal without a model call
+/// (US-6.1 AC2 / US-6.2), the final-answer deploy-claim check (core#681), metering (HUP-S7.5) and
+/// the trajectory recorder (HUP-S9.3). The HTTP route ([`SessionManager::send`]) and the ACP
+/// transport ([`SessionManager::acp_turn`], L1-WP07b) both run it, so neither has fewer gates.
+#[allow(clippy::too_many_arguments)]
+fn gated_chat_turn(
+    s: &Arc<Session>,
+    registry: &ToolRegistry,
+    origins: crate::deploy_claims::OriginFn<'static>,
+    also: Option<&dyn EventSink>,
+    stop: &StopFlag,
+    history: &mut Vec<Message>,
+    text: &str,
+    steer: bool,
+) -> RunOutcome {
+    let session_sink = SessionSink(s.clone());
+    let mut observers: Vec<&dyn EventSink> = vec![s.metering.as_ref()];
+    if let Some((rec, _)) = &s.trajectory {
+        observers.push(rec.as_ref());
+    }
+    if let Some(a) = also {
+        observers.push(a);
+    }
+    let tee = TeeSink {
+        observers,
+        last: &session_sink,
+    };
+    // core#681: every final answer is checked for deploy claims before anyone reads it.
+    let sink = crate::deploy_claims::ClaimGuardSink::new(
+        &tee,
+        &s.claims,
+        s.claim_reader.as_ref(),
+        member_texts(history, Some(text)),
+        assistant_texts(history),
+        vec![s.cfg.system_prompt.clone()],
+        origins,
+    );
+    // US-6.1 AC2 / US-6.2: a deploy request while the gate blocks is answered with the refusal,
+    // the findings and the proposed fix, without a model call or any tool call.
+    let outcome = match s.deploy_guard().and_then(|g| g.answer_to(text)) {
+        Some(refusal) => {
+            answer_without_model(&sink, history, text, refusal.clone());
+            RunOutcome::Answered(refusal)
+        }
+        None => {
+            let opts = TurnOptions {
+                steer: steer.then(|| s.steer.clone()),
+                ..s.opts.clone()
+            };
+            run_turn_with(
+                &s.cfg,
+                &opts,
+                s.llm.as_ref(),
+                registry,
+                &sink,
+                stop,
+                history,
+                text,
+            )
+        }
+    };
+    crate::deploy_claims::apply_corrections(history, &sink.corrections());
+    // Workflow verdicts arrive after `done`, so drain only once the turn has returned.
+    s.metering_store.append(s.metering.take_records());
+    outcome
+}
+
+/// core#681: where each call of a turn ran, for the deploy-claim check: core-hosted calls are
+/// core's, and an MCP tool is the node server's only when the server the MCP host registered for
+/// that name is core's own node entry (see [`crate::deploy_claims::evidence_origin`]).
+fn claim_origins(
+    mcp: Option<Arc<McpHost>>,
+    core_exe: Option<std::path::PathBuf>,
+) -> crate::deploy_claims::OriginFn<'static> {
+    Box::new(move |name, host| {
+        let server = mcp.as_ref().and_then(|m| m.server_for(name));
+        crate::deploy_claims::evidence_origin(host, server.as_ref(), core_exe.as_deref())
+    })
+}
+
+/// core#681 review 3: Hermes's earlier replies in this conversation (a "yes" to "Shall I deploy
+/// it?" is a deploy request).
+fn assistant_texts(history: &[Message]) -> Vec<String> {
+    history
+        .iter()
+        .filter(|m| m.role == citrate_agent_loop::Role::Assistant && !m.content.is_empty())
+        .map(|m| m.content.clone())
+        .collect()
+}
+
+/// core#681: what the member wrote in this conversation (earlier user messages, and `current`).
+fn member_texts(history: &[Message], current: Option<&str>) -> Vec<String> {
+    history
+        .iter()
+        .filter(|m| m.role == citrate_agent_loop::Role::User)
+        .map(|m| m.content.clone())
+        .chain(current.map(str::to_string))
+        .collect()
 }
 
 /// A turn the sidecar answers itself (the deploy guard's refusal): the same events a model turn

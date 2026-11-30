@@ -76,6 +76,7 @@
 //! That crate is async and tied to the legacy tool trait, so the logic is re-homed here as a
 //! synchronous, dependency-light library.
 
+pub mod agent_sandbox;
 mod git_state;
 pub mod sandbox;
 #[cfg(windows)]

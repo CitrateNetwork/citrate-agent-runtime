@@ -17,7 +17,7 @@
 //!   (`RunReport::git_warnings`).
 //! - **Linux: bubblewrap** (`bwrap`, found only in fixed system directories). The run gets fresh
 //!   namespaces with networking unshared (`--unshare-all`), read-only binds of the system and
-//!   toolchain directories, writable binds of the granted folders and the scratch HOME, and
+//!   toolchain directories (of `/etc`, only the files in [`LINUX_ETC_READ`]), writable binds of the granted folders and the scratch HOME, and
 //!   read-only masks over `.git/hooks` and the `.env*` files that exist at the top of a granted
 //!   folder ([`bwrap_command`]). `.git/config` is writable (HGW-2), as on macOS. A Landlock fallback is not implemented: with no
 //!   working `bwrap` the backend is unavailable.
@@ -420,7 +420,37 @@ pub fn seatbelt_command(spec: &SandboxSpec, program: &Path, args: &[String]) -> 
 
 /// System locations bound read-only on Linux (missing ones are skipped).
 pub const LINUX_SYSTEM_READ: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/opt",
+];
+
+/// The files and folders under `/etc` a program needs to start and resolve names, bound read-only
+/// one by one (missing ones are skipped). The rest of `/etc` does not exist inside the sandbox.
+pub const LINUX_ETC_READ: &[&str] = &[
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/host.conf",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/gai.conf",
+    "/etc/localtime",
+    "/etc/timezone",
+    "/etc/locale.alias",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/os-release",
+    "/etc/lsb-release",
+    "/etc/mime.types",
+    "/etc/protocols",
+    "/etc/services",
+    "/etc/ssl/certs",
+    "/etc/ca-certificates",
+    "/etc/ca-certificates.conf",
+    "/etc/pki/ca-trust",
+    "/etc/pki/tls/certs",
+    "/etc/crypto-policies",
 ];
 
 /// The `bwrap` argv (after the executable) for one run.
@@ -437,7 +467,7 @@ pub fn bwrap_command(spec: &SandboxSpec, program: &Path, args: &[String]) -> Vec
         "--tmpfs".as_ref(),
         "/tmp".as_ref(),
     ]);
-    for y in LINUX_SYSTEM_READ {
+    for y in LINUX_SYSTEM_READ.iter().chain(LINUX_ETC_READ) {
         push(&["--ro-bind-try".as_ref(), y.as_ref(), y.as_ref()]);
     }
     for r in &spec.read_roots {
