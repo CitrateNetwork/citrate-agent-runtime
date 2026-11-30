@@ -55,6 +55,7 @@ impl Fx {
             "ws/.git/worktrees/s1/HEAD",
             "ref: refs/heads/agent/codex/s1\n",
         );
+        w("ws/.git/worktrees/s1/index", "DIRC");
         w(
             "ws/.citrate/worktrees/s1/.git",
             &format!("gitdir: {}\n", base.join("ws/.git/worktrees/s1").display()),
@@ -159,6 +160,27 @@ fn a_write_root_inside_a_denied_folder_is_refused() {
 }
 
 #[test]
+fn a_worktree_missing_an_admin_file_is_refused() {
+    // The files the agent may not change must exist at launch: a missing one could be created
+    // from inside the sandbox.
+    for name in ["commondir", "gitdir", "HEAD", "index"] {
+        let fx = Fx::new();
+        std::fs::remove_file(fx.p("ws/.git/worktrees/s1").join(name)).expect("rm");
+        let err = fx.spec().validate().expect_err(name);
+        assert!(err.contains(name), "{name}: {err}");
+    }
+    // Nor may one of them, or the info folder, be a link.
+    let fx = Fx::new();
+    let admin = fx.p("ws/.git/worktrees/s1");
+    std::fs::remove_file(admin.join("index")).expect("rm");
+    std::os::unix::fs::symlink(fx.p("other/private.txt"), admin.join("index")).expect("link");
+    assert!(fx.spec().validate().is_err(), "a linked index");
+    let fx = Fx::new();
+    std::os::unix::fs::symlink(fx.p("other"), fx.p("ws/.git/worktrees/s1/info")).expect("link");
+    assert!(fx.spec().validate().is_err(), "a linked info folder");
+}
+
+#[test]
 fn the_root_folder_is_never_a_root() {
     let fx = Fx::new();
     let mut s = fx.spec();
@@ -192,6 +214,7 @@ fn seatbelt_denials_come_after_every_allow() {
         "(deny file-read* file-write* (subpath (param \"D0\")))",
         "(deny file-write* (require-all (subpath (param \"W\"))",
         "(deny file-write* (require-all (subpath (param \"A\"))",
+        "(deny file-write* (require-all (subpath (param \"A\")) (regex #\"/[iI][nN][fF][oO](/[^/]+)?$\")))",
     ] {
         let at = p
             .find(deny)
@@ -304,6 +327,26 @@ fn bwrap_protections_sit_on_top_of_the_writable_binds() {
     assert!(pos("--ro-bind", &admin.join("commondir")) > last_bind);
     assert!(pos("--ro-bind", &admin.join("gitdir")) > last_bind);
     assert!(pos("--ro-bind", &admin.join("HEAD")) > last_bind);
+    assert!(pos("--ro-bind", &admin.join("index")) > last_bind);
+    // The admin info folder (per-worktree sparse-checkout and the like) is read only: a fresh
+    // read-only tmpfs when it is missing, the folder itself when it exists.
+    let info = admin.join("info");
+    let ro = info.display().to_string();
+    let tmpfs = a
+        .windows(2)
+        .position(|w| w[0] == "--tmpfs" && w[1] == ro)
+        .unwrap_or_else(|| panic!("--tmpfs {ro} missing: {a:?}"));
+    assert!(tmpfs > last_bind, "{a:?}");
+    assert!(a[tmpfs..]
+        .windows(2)
+        .any(|w| w[0] == "--remount-ro" && w[1] == ro));
+    std::fs::create_dir(&info).expect("mkdir");
+    let a = strs(&agent_bwrap_command(&fx.spec(), Path::new("/bin/sh"), &[]));
+    assert!(
+        a.windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == ro && w[2] == ro),
+        "{a:?}"
+    );
     // The shared git folder is read-only, bound before the admin folder that sits inside it.
     assert!(pos("--ro-bind", &fx.p("ws/.git")) < pos("--bind", &admin));
 }
@@ -554,6 +597,9 @@ fn the_shared_git_folder_and_the_worktree_pointer_are_read_only() {
         admin.join("commondir"),
         admin.join("gitdir"),
         admin.join("config.worktree"),
+        admin.join("index"),
+        admin.join("info/sparse-checkout"),
+        admin.join("info"),
         fx.wt().join(".git"),
     ];
     for t in &targets {
