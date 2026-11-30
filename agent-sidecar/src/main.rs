@@ -104,6 +104,10 @@
 //!                               or `1` = open, anything else = the managed browser opens only
 //!                               developer-allowed origins on this machine (optional)
 //!
+//! L1-WP07b: `citrate-agent-sidecar --acp` runs Hermes as an ACP agent on stdin and stdout
+//! instead (see `agent_sidecar::acp_main` for its variables: CITRATE_ROUTE_BASE_URL,
+//! CITRATE_ROUTE_TOKEN, CITRATE_ROUTE_MODEL, CITRATE_HERMES_ACP_PROMPT_FILE, all required).
+//!
 //! HUP-S1.9: `citrate-agent-sidecar --worker toolchain` runs this binary as the toolchain worker
 //! process instead (stdio line protocol, started and supervised by the control-plane process; it
 //! reads the same `CITRATE_HERMES_TOOLCHAIN*` variables). On SIGTERM or Ctrl-C the control plane
@@ -125,6 +129,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some(agent_sidecar::workers::WORKER_ARG) {
         let kind = args.get(1).map(String::as_str).unwrap_or("");
         std::process::exit(agent_sidecar::workers::run_worker(kind));
+    }
+    // L1-WP07b: `--acp` alone serves Hermes as an ACP agent on stdin and stdout
+    // (agent_sidecar::acp_main); every other invocation is the HTTP control plane, as before.
+    if agent_sidecar::acp_main::is_acp(&args) {
+        return tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(agent_sidecar::acp_main::serve_stdio())
+            .map_err(Into::into);
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
