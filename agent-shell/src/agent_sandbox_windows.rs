@@ -1359,6 +1359,34 @@ pub fn spawn_agent(
     env: &[(OsString, OsString)],
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
+    spawn_agent_in(
+        session_container(session)?,
+        spec,
+        program,
+        args,
+        env,
+        limits,
+    )
+}
+
+/// A new AppContainer for `session`, before anything is granted or started in it: the caller
+/// needs its SID ([`Container::sid_string`]) for objects the agent may open, such as the egress
+/// relay's pipe. Hand it to [`spawn_agent_in`]; dropping it unused deletes the profile.
+pub fn session_container(session: &str) -> Result<Container, String> {
+    detect().map_err(|e| format!("refused: {e}"))?;
+    Container::create(&profile_name(session))
+        .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))
+}
+
+/// [`spawn_agent`] in a container made by [`session_container`].
+pub fn spawn_agent_in(
+    mut c: Container,
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+    env: &[(OsString, OsString)],
+    limits: &WindowsLimits,
+) -> Result<WindowsAgent, String> {
     spec.validate()?;
     if spec.egress_port.is_some() || spec.egress_bridge.is_some() {
         return Err(
@@ -1382,8 +1410,7 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
-    let mut c = Container::create(&profile_name(session))
-        .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
+    // The container came from `session_container`; its journal starts before any change.
     if let Some(dir) = &limits.journal {
         c.open_journal(dir)
             .map_err(|e| format!("refused: cannot start the sandbox journal: {e}"))?;
