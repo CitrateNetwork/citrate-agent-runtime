@@ -71,9 +71,10 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     AclSizeInformation, AddAce, EqualSid, FreeSid, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenAppContainerSid,
-    TokenIsAppContainer, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SE_DACL_PROTECTED,
+    TokenIsAppContainer, TokenOwner, TokenUser, ACE_HEADER, ACL, ACL_REVISION,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SE_DACL_PROTECTED,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
@@ -94,7 +95,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
@@ -687,32 +688,43 @@ struct Journal {
     isolated: Vec<Isolated>,
 }
 
-fn parse_journal(text: &str) -> Option<Journal> {
+/// Reads a journal back. Only the last line can be torn (each line is written and synced before
+/// its change is made), so an unreadable last line is skipped: that change was never made. Any
+/// other unreadable line, or a missing header, means the journal is damaged: it is not replayed.
+fn parse_journal(text: &str) -> Result<Journal, String> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut j = Journal::default();
-    for (n, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+    for (n, line) in lines.iter().enumerate() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            // A torn last line (the crash hit mid-write): that change was never made.
             continue;
         };
-        if n == 0 {
-            j.profile = v.get("profile")?.as_str()?.to_string();
-            j.sid = sid_bytes_of(v.get("sid")?.as_str()?)?;
-        } else if let Some(g) = v.get("grant").and_then(|g| g.as_str()) {
-            j.grants.push(unhex16(g)?);
-        } else if let Some(p) = v.get("isolate").and_then(|p| p.as_str()) {
-            j.isolated.push(Isolated {
-                path: unhex16(p)?,
-                was_protected: v.get("was_protected")?.as_bool()?,
-                explicit: v
-                    .get("explicit")?
-                    .as_array()?
-                    .iter()
-                    .map(|a| unhex(a.as_str()?))
-                    .collect::<Option<Vec<_>>>()?,
-            });
-        }
+        let mut entry = || -> Option<()> {
+            if n == 0 {
+                j.profile = v.get("profile")?.as_str()?.to_string();
+                j.sid = sid_bytes_of(v.get("sid")?.as_str()?)?;
+            } else if let Some(g) = v.get("grant").and_then(|g| g.as_str()) {
+                j.grants.push(unhex16(g)?);
+            } else {
+                let p = v.get("isolate").and_then(|p| p.as_str())?;
+                j.isolated.push(Isolated {
+                    path: unhex16(p)?,
+                    was_protected: v.get("was_protected")?.as_bool()?,
+                    explicit: v
+                        .get("explicit")?
+                        .as_array()?
+                        .iter()
+                        .map(|a| unhex(a.as_str()?))
+                        .collect::<Option<Vec<_>>>()?,
+                });
+            }
+            Some(())
+        };
+        let _ = entry();
     }
-    (!j.profile.is_empty()).then_some(j)
+    if j.profile.is_empty() {
+        return Err("it has no header".to_string());
+    }
+    Ok(j)
 }
 
 /// The bytes of an `S-1-15-2-...` SID string.
@@ -739,25 +751,61 @@ fn sid_bytes_of(s: &str) -> Option<Vec<u8>> {
 /// behind, from their journals in `dir`: each grant is revoked, each protected object gets its
 /// own ACEs and inheritance back (last change first), the profile is deleted, and the journal is
 /// removed once all of that worked. Run it when Core starts, before any session. Returns how many
-/// journals were fully undone; one that could not be (or could not be read) stays for next time.
+/// journals were fully undone; one that could not be undone stays for next time.
+///
+/// Recovery rewrites permissions with the member's full rights, so its input is checked first:
+/// `dir` must be a real folder (not a link or other reparse point), and only plain files owned by
+/// this user (or by the default owner of what this process creates) are replayed. A journal that
+/// fails a check, or is damaged ([`parse_journal`]), is kept and named in the error, after every
+/// other journal was recovered.
 pub fn recover_journals(dir: &Path) -> Result<usize, String> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
+    match is_reparse_point(dir) {
+        Ok(true) => {
+            return Err(format!(
+                "refused: the sandbox journal folder {} is a link",
+                dir.display()
+            ))
+        }
+        Ok(false) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("cannot read the sandbox journal folder: {e}")),
-    };
+    }
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read the sandbox journal folder: {e}"))?;
     let mut done = 0;
+    let mut kept: Vec<String> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("journal") {
             continue;
         }
-        let Some(j) = std::fs::read_to_string(&path)
-            .ok()
-            .as_deref()
-            .and_then(parse_journal)
-        else {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let plain = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            && !is_reparse_point(&path).unwrap_or(true);
+        if !plain {
+            kept.push(format!("{name} (not a plain file)"));
             continue;
+        }
+        match owned_by_me(&path) {
+            Ok(true) => {}
+            Ok(false) => {
+                kept.push(format!("{name} (not owned by this user)"));
+                continue;
+            }
+            Err(e) => {
+                kept.push(format!("{name} (owner unreadable: {e})"));
+                continue;
+            }
+        }
+        let j = match std::fs::read_to_string(&path)
+            .map_err(|e| format!("unreadable: {e}"))
+            .and_then(|t| parse_journal(&t))
+        {
+            Ok(j) => j,
+            Err(why) => {
+                kept.push(format!("{name} ({why})"));
+                continue;
+            }
         };
         let mut undone = true;
         let mut seen: Vec<&Vec<u16>> = Vec::new();
@@ -777,7 +825,116 @@ pub fn recover_journals(dir: &Path) -> Result<usize, String> {
             done += 1;
         }
     }
-    Ok(done)
+    if kept.is_empty() {
+        Ok(done)
+    } else {
+        Err(format!(
+            "{done} interrupted session(s) undone; kept for review: {}",
+            kept.join(", ")
+        ))
+    }
+}
+
+/// Whether `path` is owned by this process's user, or by the default owner of the objects this
+/// process creates (an elevated administrator's new files are owned by the Administrators group).
+fn owned_by_me(path: &Path) -> io::Result<bool> {
+    let w = wide(path.as_os_str());
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `w` is NUL-terminated; on success `owner` points into `sd`, which is freed below.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let r = if owner.is_null() {
+        Ok(false)
+    } else {
+        my_sids_include(owner)
+    };
+    // SAFETY: allocated by GetNamedSecurityInfoW, freed once.
+    unsafe { LocalFree(sd) };
+    r
+}
+
+/// Whether `sid` is this process token's user or its default owner.
+fn my_sids_include(sid: PSID) -> io::Result<bool> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: the current-process pseudo handle; `token` is checked.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `token` is a fresh handle nothing else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token as RawHandle) };
+    let t = token.as_raw_handle() as HANDLE;
+    for class in [TokenUser, TokenOwner] {
+        let mut len = 0u32;
+        // SAFETY: a size query (null buffer) fails with ERROR_INSUFFICIENT_BUFFER by design.
+        unsafe { GetTokenInformation(t, class, null_mut(), 0, &mut len) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: `buf` is pointer-aligned and at least `len` bytes.
+        if unsafe { GetTokenInformation(t, class, buf.as_mut_ptr().cast(), len, &mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: TOKEN_USER and TOKEN_OWNER both begin with the SID pointer, into `buf`.
+        let mine = unsafe { *(buf.as_ptr() as *const PSID) };
+        // SAFETY: both SIDs are valid.
+        if !mine.is_null() && unsafe { EqualSid(mine, sid) } != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses a journal folder a session could reach: relative, missing, a link, or equal to, inside
+/// or holding any folder the session may write or read (its write roots, which include the scratch
+/// HOME and state folders, and its read roots). Recovery trusts what it finds there.
+fn check_journal_dir(spec: &AgentSandboxSpec, dir: &Path) -> Result<(), String> {
+    let refuse = |why: &str| {
+        Err(format!(
+            "refused: the sandbox journal folder {} {why}",
+            dir.display()
+        ))
+    };
+    if !dir.is_absolute() {
+        return refuse("is relative");
+    }
+    match is_reparse_point(dir) {
+        Ok(false) => {}
+        Ok(true) => return refuse("is a link"),
+        Err(e) => return refuse(&format!("is unavailable: {e}")),
+    }
+    let d = match std::fs::canonicalize(dir) {
+        Ok(d) => d,
+        Err(e) => return refuse(&format!("is unavailable: {e}")),
+    };
+    let reach = spec
+        .write_roots()
+        .into_iter()
+        .chain(spec.read_roots.iter().cloned());
+    for r in reach {
+        let r = std::fs::canonicalize(&r).unwrap_or(r);
+        if d.starts_with(&r) || r.starts_with(&d) {
+            return refuse(&format!(
+                "overlaps the session folder {}",
+                plain_path(&r).display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
@@ -1382,6 +1539,7 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
+    let _ = check_journal_dir;
     let mut c = Container::create(&profile_name(session))
         .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     if let Some(dir) = &limits.journal {
@@ -1579,10 +1737,38 @@ mod tests {
         assert_eq!(j.isolated.len(), 1);
         assert_eq!(j.isolated[0].explicit, vec![vec![0u8, 1]]);
         assert!(
-            parse_journal("{\"grant\":\"00\"}").is_none(),
+            parse_journal("{\"grant\":\"00\"}").is_err(),
             "no header, no journal"
         );
         assert_eq!(unhex16(&p), Some(w));
+    }
+
+    #[test]
+    fn a_damaged_journal_is_not_replayed() {
+        let w = wide(OsStr::new(r"C:\w"));
+        let p = hex16(&w);
+        let head = "{\"profile\":\"citrate.agent.1\",\"sid\":\"S-1-15-2-1-2-3-4-5-6-7\"}";
+        // A bad line that is not the last cannot be a torn write.
+        let middle = format!("{head}\n{{\"grant\":\"0\n{{\"grant\":\"{p}\"}}\n");
+        assert_eq!(
+            parse_journal(&middle).err().as_deref(),
+            Some("line 2 is damaged")
+        );
+        // A complete line with a value that does not decode.
+        let bad = format!("{head}\n{{\"grant\":\"zz\"}}\n");
+        assert_eq!(
+            parse_journal(&bad).err().as_deref(),
+            Some("line 2 is damaged")
+        );
+        // A line of a kind recovery does not know.
+        let unknown = format!("{head}\n{{\"other\":1}}\n");
+        assert!(parse_journal(&unknown).is_err());
+        // A torn header is no journal, not a torn last line.
+        assert!(parse_journal("{\"profile\":\"citr").is_err());
+        assert!(parse_journal("").is_err());
+        // Control: the same journal without the damage reads back.
+        let ok = format!("{head}\n{{\"grant\":\"{p}\"}}\n");
+        assert_eq!(parse_journal(&ok).expect("journal").grants, vec![w]);
     }
 
     #[test]
