@@ -1,9 +1,10 @@
 //! HUP-S6.3 — the dApp-forge toolchain as sidecar-hosted session tools.
 //!
-//! Four tools, registered in every session only when `CITRATE_HERMES_TOOLCHAIN=1` (default off):
+//! Five tools, registered in every session only when `CITRATE_HERMES_TOOLCHAIN=1` (default off):
 //!
 //! | tool           | program | fixed argv                                                       | verdict                    |
 //! |----------------|---------|------------------------------------------------------------------|----------------------------|
+//! | `forge_build`  | forge   | `build --force`                                                  | built, a contract has bytecode |
 //! | `forge_test`   | forge   | `test --json [--match-test T] [--match-contract C]`              | all tests pass             |
 //! | `slither_scan` | slither | `. --sarif - --exclude-dependencies --disable-color --compile-force-framework foundry` | no finding ≥ `fail_on` |
 //! | `aderyn_scan`  | aderyn  | `. --output aderyn-report.sarif --stdout --skip-update-check`    | no finding ≥ `fail_on`     |
@@ -91,8 +92,14 @@ pub const SANDBOX_ENV: &str = "CITRATE_HERMES_SHELL_SANDBOX";
 /// The chain's pinned compiler version (looked up in the per-user svm dir by default).
 pub const PINNED_SOLC: &str = "0.8.36";
 
+/// L2-WP14: the compile step as an agent tool. The verdict is built here from forge's exit status
+/// and the artifacts in `out/` (the full `forge build --json` compiler output is far larger than
+/// the capture cap for a project with dependencies, and the artifacts are what core reads).
+pub const FORGE_BUILD_TOOL: &str = "forge_build";
+
 /// The tool names this module owns (reserved in sessions while it is on).
-pub const TOOL_NAMES: [&str; 4] = [
+pub const TOOL_NAMES: [&str; 5] = [
+    FORGE_BUILD_TOOL,
     FORGE_TEST_TOOL,
     SLITHER_SCAN_TOOL,
     ADERYN_SCAN_TOOL,
@@ -371,6 +378,14 @@ impl ToolchainHost {
         };
         vec![
             spec(
+                FORGE_BUILD_TOOL,
+                "Compile a Foundry project with forge build (always a full rebuild) and list the artifacts it built. Warnings are counted by compiler code; compiler errors come back as diagnostics.",
+                serde_json::json!({
+                    "project": project,
+                    "timeout_secs": timeout(DEFAULT_TIMEOUT_SECS),
+                }),
+            ),
+            spec(
                 FORGE_TEST_TOOL,
                 "Run forge test on a Foundry project and report how many tests passed and failed. The result comes from forge's JSON report, not from reading the code.",
                 serde_json::json!({
@@ -568,6 +583,15 @@ struct RunContext<'a> {
 fn plan_call(tool: &str, args: &Args, project: &Path) -> Result<CallPlan, String> {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     match tool {
+        // Like forge_test, always a full rebuild: an artifact planted in `out/` is never listed
+        // as this build's.
+        FORGE_BUILD_TOOL => Ok(CallPlan {
+            program: "forge",
+            argv: s(&["build", "--force"]),
+            wall_secs: int_arg(args, "timeout_secs", DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS)?,
+            threshold: Severity::High,
+            test_limit: None,
+        }),
         FORGE_TEST_TOOL => {
             // `--force` clears `out/` and the cache and rebuilds from the sources. Without it,
             // forge skips an unchanged build and leaves whatever sits in `out/`, so an artifact
@@ -709,7 +733,19 @@ fn judge_run(tool: &str, plan: &CallPlan, r: &RunReport, ctx: &RunContext<'_>) -
             .to_content(),
         );
     }
+    let built = r.exit_code == Some(0);
+    let artifacts = match tool {
+        FORGE_TEST_TOOL => crate::toolchain_reports::forge_artifacts(ctx.project),
+        // What sits in out/ after a failed build is not this build's output.
+        FORGE_BUILD_TOOL if built => crate::toolchain_reports::forge_artifacts(ctx.project),
+        _ => Default::default(),
+    };
     let verdict = match tool {
+        FORGE_BUILD_TOOL => judge_forge_build(
+            r.exit_code,
+            &format!("{}\n{}", r.stderr, r.stdout),
+            &artifacts,
+        ),
         FORGE_TEST_TOOL => verify_forge_test_output(&r.stdout),
         SLITHER_SCAN_TOOL => verify_sarif_output(&r.stdout, SarifProfile::Slither, plan.threshold),
         ADERYN_SCAN_TOOL => verify_sarif_output(&r.stdout, SarifProfile::Aderyn, plan.threshold),
@@ -727,11 +763,7 @@ fn judge_run(tool: &str, plan: &CallPlan, r: &RunReport, ctx: &RunContext<'_>) -
         } else {
             None
         },
-        artifacts: if tool == FORGE_TEST_TOOL {
-            crate::toolchain_reports::forge_artifacts(ctx.project)
-        } else {
-            Default::default()
-        },
+        artifacts,
     };
     // HGW-4: with no report to judge, the model needs the cause. Recognized compiler errors are
     // handed over sanitized (trusted, as before). When none is recognized (a missing compiler, a
@@ -783,6 +815,120 @@ fn judge_run(tool: &str, plan: &CallPlan, r: &RunReport, ctx: &RunContext<'_>) -
     match stderr_tail {
         Some(_) => ToolOutcome::Untrusted(env.to_content()),
         None => ToolOutcome::Ok(env.to_content()),
+    }
+}
+
+/// At most this many artifact names and warning codes are listed in a forge_build verdict.
+const MAX_LISTED: usize = 20;
+
+/// `text` without ANSI CSI sequences (forge colours its output).
+fn strip_csi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A forge artifact name that is safe to hand the model: `<File>.sol/<Contract>.json` with
+/// identifier characters only. Anything else (project-authored text) is counted, not listed.
+fn plain_artifact_name(name: &str) -> bool {
+    let ident = |s: &str, extra: &str| {
+        (1..=96).contains(&s.len())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || extra.contains(c))
+    };
+    match name.split_once('/') {
+        Some((file, json)) => {
+            file.strip_suffix(".sol").is_some_and(|f| ident(f, "-."))
+                && json.strip_suffix(".json").is_some_and(|j| ident(j, ""))
+        }
+        None => false,
+    }
+}
+
+/// The forge_build verdict: forge exited 0 and at least one contract has creation bytecode.
+/// Warnings are counted, and their solc codes listed; their text (project-influenced) is not
+/// passed on. A failed build carries `evidence.error`, so its compiler errors come back as
+/// sanitized diagnostics.
+fn judge_forge_build(
+    exit_code: Option<i32>,
+    output: &str,
+    artifacts: &std::collections::BTreeMap<String, String>,
+) -> citrate_agent_loop::verifiers_tooling::ToolchainVerdict {
+    let mut warnings = 0usize;
+    let mut codes = std::collections::BTreeSet::new();
+    for line in strip_csi(output).lines() {
+        let Some(rest) = line.trim().strip_prefix("Warning") else {
+            continue;
+        };
+        warnings += 1;
+        let code = rest
+            .trim_start()
+            .strip_prefix('(')
+            .and_then(|r| r.split_once(')'))
+            .and_then(|(n, _)| n.parse::<u32>().ok());
+        if let Some(n) = code.filter(|_| codes.len() < MAX_LISTED) {
+            codes.insert(n);
+        }
+    }
+    let listed: Vec<&String> = artifacts
+        .keys()
+        .filter(|k| plain_artifact_name(k))
+        .take(MAX_LISTED)
+        .collect();
+    let mut evidence = serde_json::json!({
+        "artifacts": listed,
+        "artifacts_unlisted": artifacts.len() - listed.len(),
+        "warnings": warnings,
+        "warning_codes": codes,
+    });
+    let warned = if warnings == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {warnings} warning{}",
+            if warnings == 1 { "" } else { "s" }
+        )
+    };
+    let (passed, reason) = match exit_code {
+        Some(0) if artifacts.is_empty() => (
+            false,
+            "forge build: no contract with bytecode was built".to_string(),
+        ),
+        Some(0) => (
+            true,
+            format!(
+                "forge build: {} contract{} built{warned}",
+                artifacts.len(),
+                if artifacts.len() == 1 { "" } else { "s" }
+            ),
+        ),
+        other => {
+            let status = match other {
+                Some(c) => format!("exit code {c}"),
+                None => "no exit code".to_string(),
+            };
+            if let Some(o) = evidence.as_object_mut() {
+                o.insert("error".into(), serde_json::json!("the build failed"));
+            }
+            (false, format!("forge build failed ({status})"))
+        }
+    };
+    citrate_agent_loop::verifiers_tooling::ToolchainVerdict {
+        passed,
+        reason,
+        evidence,
     }
 }
 
