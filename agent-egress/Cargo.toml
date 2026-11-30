@@ -11,3 +11,6 @@ description = "The agent sandbox's only way out (L2-WP10): a loopback HTTP CONNE
 citrate-agent-guard = { path = "../agent-guard" }
 base64 = "0.22"
 getrandom = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
