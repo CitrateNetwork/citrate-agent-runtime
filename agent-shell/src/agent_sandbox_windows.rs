@@ -232,11 +232,18 @@ fn aces(dacl: *const ACL) -> io::Result<Vec<Vec<u8>>> {
         if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: GetAce returned a pointer to a whole ACE inside `dacl`; its header gives the size.
-        let bytes = unsafe {
-            let h = *(ace as *const ACE_HEADER);
-            std::slice::from_raw_parts(ace as *const u8, usize::from(h.AceSize))
-        };
+        if ace.is_null() {
+            return Err(io::Error::other("GetAce returned no ACE"));
+        }
+        // SAFETY: GetAce succeeded and returned a non-null pointer to an ACE inside `dacl`, which
+        // starts with its header.
+        let h = unsafe { std::ptr::read_unaligned(ace as *const ACE_HEADER) };
+        let len = usize::from(h.AceSize);
+        if len < size_of::<ACE_HEADER>() || len > size.AclBytesInUse as usize {
+            return Err(io::Error::other("an ACE with an impossible size"));
+        }
+        // SAFETY: the header says the ACE is `len` bytes, all inside the ACL (checked above).
+        let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, len) };
         out.push(bytes.to_vec());
     }
     Ok(out)
