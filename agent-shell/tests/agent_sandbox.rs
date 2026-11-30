@@ -587,6 +587,29 @@ fn seatbelt_profile_allows_only_the_relay_port() {
 }
 
 #[test]
+fn the_summary_names_the_relay_when_there_is_one() {
+    let fx = Fx::new();
+    let b = Backend::Seatbelt {
+        exe: PathBuf::from("/usr/bin/sandbox-exec"),
+    };
+    let none = fx.spec().summary(&b);
+    assert_eq!(none.network, "denied");
+    assert!(none.summary.contains("no network;"), "{}", none.summary);
+    let mut s = fx.spec();
+    s.egress_port = Some(47811);
+    let relay = s.summary(&b);
+    assert_eq!(relay.network, "relay");
+    assert!(
+        relay
+            .summary
+            .contains("network only through the session's egress relay")
+            && !relay.summary.contains("no network"),
+        "{}",
+        relay.summary
+    );
+}
+
+#[test]
 fn a_zero_egress_port_is_refused() {
     let fx = Fx::new();
     let mut s = fx.spec();
