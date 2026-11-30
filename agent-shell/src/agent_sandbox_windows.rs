@@ -22,6 +22,8 @@
 //!   and the `.env*` files at the top of the worktree at launch (neither readable nor writable,
 //!   except `.env.example` and `.env.sample`: the Linux backend's coverage). A git worktree spec
 //!   ([`AgentSandboxSpec::git`]) is refused until its admin-folder protections exist here.
+//!   Protections cover what exists at launch: a `.env*` file, a `.git` or a deny root created
+//!   during the session inside a granted folder inherits that folder's grant.
 //! - **A Job Object** with `KILL_ON_JOB_CLOSE`, no breakaway, `DIE_ON_UNHANDLED_EXCEPTION`, a bound
 //!   on live processes ([`WindowsLimits`]), an optional bound on committed memory, and the UI
 //!   restrictions (no clipboard, no other processes' window handles, no system settings, no
@@ -34,6 +36,13 @@
 //!   no other handle), since a capability-less container cannot open `NUL` (ADR finding 3).
 //! - **An allowlisted environment** ([`CONTAINER_ENV`] plus the scratch folders plus the caller's
 //!   variables): nothing else of the parent's environment crosses.
+//! - **No git and no null device inside, refused visibly** (lead decision (c) for 0.6.0, see
+//!   [`crate::windows_refusal`]): a capability-less container cannot open `NUL`, so git (which
+//!   opens it at every start) and tools that discard output through it cannot run inside. On
+//!   Windows git runs in Core only. An agent program that is git is refused before launch with
+//!   [`NEEDS_GIT_OR_NULL_DEVICE`]; with [`WindowsLimits::refusal_shim`] a tool inside that starts
+//!   git by name gets the same message from a stand-in first on its `PATH`; and
+//!   [`AgentOutput::refusal`] recognises a null-device failure in a finished agent's output.
 //!
 //! When the agent ends, its grants are removed, every isolated object's DACL is put back and the
 //! profile is deleted. Windows also gives the container a private profile folder of its own
@@ -45,6 +54,9 @@
 
 use crate::agent_sandbox::AgentSandboxSpec;
 use crate::sandbox::{SandboxSummary, SCRATCH_LABEL};
+use crate::windows_refusal::{
+    is_git_program, refusal_for, GIT_STAND_IN_NAME, NEEDS_GIT_OR_NULL_DEVICE,
+};
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -154,6 +166,10 @@ pub struct WindowsLimits {
     /// down, durably, before it is made; [`recover_journals`] undoes what a crash left behind.
     /// `None`: no journal, so a crash mid-session leaves the changes in place.
     pub journal: Option<PathBuf>,
+    /// The `citrate-sandbox-refuse` program (absolute). When set, each session gets a copy named
+    /// `git.exe` in its scratch HOME, first on the agent's `PATH`, so a tool that starts git by
+    /// name gets [`NEEDS_GIT_OR_NULL_DEVICE`] instead of git's own failure. Core passes it.
+    pub refusal_shim: Option<PathBuf>,
 }
 
 impl Default for WindowsLimits {
@@ -162,6 +178,7 @@ impl Default for WindowsLimits {
             max_processes: 512,
             job_memory_bytes: None,
             journal: None,
+            refusal_shim: None,
         }
     }
 }
@@ -173,6 +190,18 @@ pub struct AgentOutput {
     pub code: Option<u32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+impl AgentOutput {
+    /// [`NEEDS_GIT_OR_NULL_DEVICE`] when the agent failed because it could not open the null
+    /// device (git's own message, or a message naming `NUL` with an access-denied error), so the
+    /// caller shows the refusal instead of that output.
+    pub fn refusal(&self) -> Option<&'static str> {
+        if self.code == Some(0) {
+            return None;
+        }
+        refusal_for(&self.stderr)
+    }
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -1347,10 +1376,44 @@ pub fn detect() -> Result<(), String> {
         .clone()
 }
 
+/// Copies the refusal program to `<home>\.citrate-sandbox\bin\git.exe` (inside the scratch HOME,
+/// so the session's grant covers it and nothing outside the session is changed) and returns that
+/// folder.
+fn git_stand_in(shim: &Path, home: &Path) -> io::Result<PathBuf> {
+    if !shim.is_absolute() || !shim.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not an existing absolute file",
+            shim.display()
+        )));
+    }
+    let dir = home.join(".citrate-sandbox").join("bin");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::copy(shim, dir.join(GIT_STAND_IN_NAME))?;
+    Ok(dir)
+}
+
+/// The agent's `PATH` with `first` in front: the caller's `PATH` (any case) when it passes one,
+/// otherwise this process's.
+fn path_with_first(first: &Path, env: &[(OsString, OsString)]) -> OsString {
+    let rest = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut p = first.as_os_str().to_os_string();
+    if !rest.is_empty() {
+        p.push(";");
+        p.push(rest);
+    }
+    p
+}
+
 /// Starts the agent `program args` inside the sandbox `spec` describes, with `env` added to the
 /// allowlisted environment. Refuses before anything starts if the spec fails
-/// [`AgentSandboxSpec::validate`], names a git worktree, `program` is not absolute, or any grant
-/// or protection cannot be applied.
+/// [`AgentSandboxSpec::validate`], names a git worktree, `program` is not absolute, `program` is
+/// git ([`NEEDS_GIT_OR_NULL_DEVICE`]), or any grant or protection cannot be applied.
 pub fn spawn_agent(
     session: &str,
     spec: &AgentSandboxSpec,
@@ -1374,6 +1437,9 @@ pub fn spawn_agent(
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
     }
+    if is_git_program(program) {
+        return Err(NEEDS_GIT_OR_NULL_DEVICE.to_string());
+    }
     detect().map_err(|e| format!("refused: {e}"))?;
     let home = plain_path(&spec.scratch_home);
     let roaming = home.join("AppData").join("Roaming");
@@ -1382,6 +1448,13 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
+    let stand_in = match &limits.refusal_shim {
+        Some(shim) => Some(
+            git_stand_in(shim, &home)
+                .map_err(|e| format!("refused: cannot place the git stand-in: {e}"))?,
+        ),
+        None => None,
+    };
     let mut c = Container::create(&profile_name(session))
         .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
     if let Some(dir) = &limits.journal {
@@ -1431,6 +1504,9 @@ pub fn spawn_agent(
         ("LOCALAPPDATA".into(), local.into_os_string()),
     ];
     vars.extend(env.iter().cloned());
+    if let Some(dir) = stand_in {
+        vars.push(("PATH".into(), path_with_first(&dir, env)));
+    }
     launch(
         c,
         &plain_path(program),
@@ -1461,6 +1537,51 @@ mod tests {
         assert_eq!(line("p", &[""]), r#"p """#);
         assert_eq!(line("p", &[r#"a"b"#]), r#"p "a\"b""#);
         assert_eq!(line("p", &[r"a b\"]), r#"p "a b\\""#);
+    }
+
+    #[test]
+    fn the_git_stand_in_comes_first_on_the_agents_path() {
+        let first = Path::new(r"C:\s\.citrate-sandbox\bin");
+        let given = path_with_first(first, &[("Path".into(), r"C:\a;C:\b".into())]);
+        assert_eq!(
+            given,
+            OsString::from(r"C:\s\.citrate-sandbox\bin;C:\a;C:\b")
+        );
+        let inherited = path_with_first(first, &[]);
+        let mine = std::env::var_os("PATH").unwrap_or_default();
+        assert!(inherited
+            .to_string_lossy()
+            .starts_with(r"C:\s\.citrate-sandbox\bin"));
+        assert!(inherited
+            .to_string_lossy()
+            .ends_with(&*mine.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_missing_or_relative_stand_in_is_refused() {
+        let home = std::env::temp_dir();
+        assert!(git_stand_in(Path::new(r"relative\refuse.exe"), &home).is_err());
+        assert!(git_stand_in(Path::new(r"C:\no\such\citrate-sandbox-refuse.exe"), &home).is_err());
+    }
+
+    #[test]
+    fn a_null_device_failure_reads_as_the_refusal() {
+        let out = |code, err: &str| AgentOutput {
+            code,
+            stdout: Vec::new(),
+            stderr: err.as_bytes().to_vec(),
+        };
+        let git = "fatal: could not open '/dev/null' for reading and writing: Permission denied\n";
+        assert_eq!(
+            out(Some(128), git).refusal(),
+            Some(NEEDS_GIT_OR_NULL_DEVICE)
+        );
+        assert_eq!(
+            out(Some(0), git).refusal(),
+            None,
+            "a success is never a refusal"
+        );
+        assert_eq!(out(Some(1), "fatal: something else\n").refusal(), None);
     }
 
     #[test]

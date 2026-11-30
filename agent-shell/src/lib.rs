@@ -85,6 +85,7 @@ pub mod sandbox;
 mod win;
 #[cfg(all(test, windows))]
 mod windows_job_acceptance_tests;
+pub mod windows_refusal;
 
 use sandbox::{Backend, SandboxMode, SandboxPolicy, SandboxSpec, SandboxSummary};
 use serde::Serialize;
