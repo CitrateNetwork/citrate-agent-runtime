@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use citrate_agent_egress::pipe_bridge::PipeBridge;
-use citrate_agent_egress::{ConnectRecord, Connector, EgressConfig, EgressProxy, RecordSink, Resolver};
+use citrate_agent_egress::{
+    ConnectRecord, Connector, EgressConfig, EgressProxy, RecordSink, Resolver,
+};
 use citrate_agent_shell::agent_sandbox::{AgentSandboxSpec, EgressBridge};
 use citrate_agent_shell::agent_sandbox_windows::{self as wsb, WindowsLimits};
 
@@ -39,7 +41,9 @@ fn code(e: std::io::Error) -> i32 {
 /// `CONNECT <target>` to the forwarder on 127.0.0.1:<port>: 0 for a 200 whose tunnel echoes
 /// `ping`, the status code otherwise (403, 407, ...), or a raw error.
 fn connect_proxy(port: &str, target: &str, auth: &str) -> i32 {
-    let Ok(port) = port.parse::<u16>() else { return 98 };
+    let Ok(port) = port.parse::<u16>() else {
+        return 98;
+    };
     let mut s = match TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         Duration::from_secs(5),
@@ -53,7 +57,10 @@ fn connect_proxy(port: &str, target: &str, auth: &str) -> i32 {
     } else {
         format!("Proxy-Authorization: Basic {auth}\r\n")
     };
-    if let Err(e) = write!(s, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n") {
+    if let Err(e) = write!(
+        s,
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n"
+    ) {
         return code(e);
     }
     let mut r = BufReader::new(s.try_clone().expect("clone"));
@@ -192,8 +199,11 @@ fn the_agent_reaches_a_listed_host_only_through_the_real_relay() {
     for d in ["wt", "home", "bin"] {
         std::fs::create_dir(base.join(d)).expect("mkdir");
     }
-    std::fs::copy(std::env::current_exe().expect("exe"), base.join("bin\\probe.exe"))
-        .expect("copy probe");
+    std::fs::copy(
+        std::env::current_exe().expect("exe"),
+        base.join("bin\\probe.exe"),
+    )
+    .expect("copy probe");
     std::fs::copy(
         env!("CARGO_BIN_EXE_citrate-egress-forward"),
         base.join("bin\\forward.exe"),
@@ -207,8 +217,8 @@ fn the_agent_reaches_a_listed_host_only_through_the_real_relay() {
     let run = |n: u16, op: &str| -> i32 {
         let c = wsb::session_container("egress-live").expect("container");
         let leaf = format!("citrate-egress-live-{}-{n}", std::process::id());
-        let bridge = PipeBridge::start(&leaf, &c.sid_string().expect("sid"), proxy.addr())
-            .expect("bridge");
+        let bridge =
+            PipeBridge::start(&leaf, &c.sid_string().expect("sid"), proxy.addr()).expect("bridge");
         let port = 47821 + n;
         let spec = AgentSandboxSpec {
             worktree: base.join("wt"),
@@ -243,22 +253,32 @@ fn the_agent_reaches_a_listed_host_only_through_the_real_relay() {
             &env,
             &WindowsLimits::default(),
         )
-        .unwrap_or_else(|e| panic!("spawn for {op:?}: {e}"));
-        let out = agent.wait_with_output(Duration::from_secs(90)).expect("wait");
+        .unwrap_or_else(|e| panic!("spawn for {:?}: {e}", op.replace(&basic, "<session token>")));
+        let out = agent
+            .wait_with_output(Duration::from_secs(90))
+            .expect("wait");
         let got = out.code.expect("the probe finished in time") as i32;
+        // The session's proxy credentials never go into the log.
+        let shown = op.replace(&basic, "<session token>");
         eprintln!(
-            "op {op:?} -> {got}; stderr: {}",
+            "op {shown:?} -> {got}; stderr: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
         got
     };
     assert_eq!(
-        run(0, &format!("connect-proxy|{{port}}|registry.npmjs.org:443|{basic}")),
+        run(
+            0,
+            &format!("connect-proxy|{{port}}|registry.npmjs.org:443|{basic}")
+        ),
         0,
         "a listed host is reached through the relay, bytes untouched"
     );
     assert_eq!(
-        run(1, &format!("connect-proxy|{{port}}|exfil.example.com:443|{basic}")),
+        run(
+            1,
+            &format!("connect-proxy|{{port}}|exfil.example.com:443|{basic}")
+        ),
         403
     );
     assert_eq!(run(2, "connect-proxy|{port}|registry.npmjs.org:443|"), 407);
