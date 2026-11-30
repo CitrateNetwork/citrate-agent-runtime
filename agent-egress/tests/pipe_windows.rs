@@ -146,6 +146,7 @@ fn session() -> Session {
         read_roots: vec![base.join("bin")],
         deny_roots: vec![],
         cwd: base.join("wt"),
+        egress_port: None,
     };
     Session { _dir: dir, spec }
 }
