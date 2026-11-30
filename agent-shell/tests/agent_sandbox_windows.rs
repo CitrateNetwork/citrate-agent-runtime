@@ -147,7 +147,8 @@ fn canon(p: &Path) -> PathBuf {
     p.canonicalize().expect("canonical")
 }
 
-/// A session: `wt` (worktree), `home` (scratch HOME), `outside` (a sibling no grant covers).
+/// A session: `wt` (worktree), `home` (scratch HOME), `outside` (a sibling no grant covers),
+/// `bin` (read and execute: the probe).
 struct Session {
     _dir: tempfile::TempDir,
     base: PathBuf,
@@ -158,14 +159,16 @@ impl Session {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("tmp");
         let base = canon(dir.path());
-        for d in ["wt", "home", "outside"] {
+        for d in ["wt", "home", "outside", "bin"] {
             std::fs::create_dir(base.join(d)).expect("mkdir");
         }
-        let spec = spec_for(
-            &base,
-            vec![canon(&std::env::current_exe().expect("exe"))],
-            vec![],
-        );
+        // The probe runs from a copy in a folder granted read and execute only.
+        std::fs::copy(
+            std::env::current_exe().expect("exe"),
+            base.join("bin\\probe.exe"),
+        )
+        .expect("copy probe");
+        let spec = spec_for(&base, vec![base.join("bin")], vec![]);
         Session {
             _dir: dir,
             base,
@@ -208,8 +211,13 @@ fn env(op: &str) -> Vec<(OsString, OsString)> {
     vec![(OP.into(), op.into())]
 }
 
+/// The probe copy in the session's `bin` folder (the first read root).
+fn probe_exe(spec: &AgentSandboxSpec) -> PathBuf {
+    spec.read_roots[0].join("probe.exe")
+}
+
 fn run_with(spec: &AgentSandboxSpec, op: &str, limits: &WindowsLimits) -> i32 {
-    let exe = canon(&std::env::current_exe().expect("exe"));
+    let exe = probe_exe(spec);
     let agent = wsb::spawn_agent("wsb-test", spec, &exe, &probe_args(), &env(op), limits)
         .unwrap_or_else(|e| panic!("spawn for {op:?}: {e}"));
     let out = agent
@@ -293,10 +301,9 @@ fn a_deny_root_inside_a_read_root_stays_unreadable() {
     std::fs::create_dir_all(tools.join("vault")).expect("mkdir");
     std::fs::write(tools.join("ok.txt"), "ok").expect("w");
     std::fs::write(tools.join("vault\\key.txt"), "TOPSECRET").expect("w");
-    let exe = canon(&std::env::current_exe().expect("exe"));
     let spec = spec_for(
         &s.base,
-        vec![exe, canon(&tools)],
+        vec![s.base.join("bin"), canon(&tools)],
         vec![canon(&tools.join("vault"))],
     );
     assert_eq!(
@@ -393,7 +400,7 @@ fn no_child_survives_the_job() {
         return;
     }
     let s = Session::new();
-    let exe = canon(&std::env::current_exe().expect("exe"));
+    let exe = probe_exe(&s.spec);
     let pidfile = s.p("wt\\pid.txt");
     let mut agent = wsb::spawn_agent(
         "wsb-test",
@@ -466,7 +473,7 @@ fn a_git_worktree_spec_is_refused_until_its_protections_exist() {
         common_dir: s.base.join("outside"),
         admin_dir: s.base.join("outside"),
     });
-    let exe = canon(&std::env::current_exe().expect("exe"));
+    let exe = probe_exe(&s.spec);
     let r = wsb::spawn_agent(
         "wsb-test",
         &spec,

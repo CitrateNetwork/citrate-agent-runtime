@@ -118,12 +118,17 @@ fn is_canonical_existing(p: &Path) -> bool {
     p.is_absolute() && std::fs::canonicalize(p).map(|c| c == p).unwrap_or(false)
 }
 
-/// Absolute, no `.` or `..` parts, and not the file system root.
+/// Absolute, no `.` or `..` parts, and not the file system root. On Windows the drive or `\\?\`
+/// prefix that canonical paths carry is part of an absolute path.
 fn is_plain_absolute(p: &Path) -> bool {
     p.is_absolute()
         && p.parent().is_some()
-        && p.components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && p.components().all(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+            )
+        })
 }
 
 fn within(p: &Path, root: &Path) -> bool {
