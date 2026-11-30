@@ -1,0 +1,13 @@
+[package]
+name = "citrate-agent-egress"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The agent sandbox's only way out (L2-WP10): a loopback HTTP CONNECT relay per session that reaches only a compiled-in list of public package, source and Citrate RPC hosts, checks every resolved address is public and connects to the address it checked, never terminates TLS, needs the session's token, and reports one record per connection. Keyless: never signs."
+
+[dependencies]
+citrate-agent-guard = { path = "../agent-guard" }
+base64 = "0.22"
+getrandom = "0.2"
