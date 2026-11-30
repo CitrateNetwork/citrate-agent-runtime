@@ -75,6 +75,18 @@ fn probe(op: &str) -> i32 {
             0
         }
         ["exit0"] => 0,
+        // Commits and touches <mb> MiB; 0 when that worked.
+        ["alloc", mb] => {
+            let Ok(mb) = mb.parse::<usize>() else {
+                return 98;
+            };
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact(mb << 20).is_err() {
+                return 90;
+            }
+            v.resize(mb << 20, 1);
+            i32::from(v.iter().step_by(4096).map(|b| *b as usize).sum::<usize>() == 0)
+        }
         // Starts a child that outlives this process, and records its pid.
         ["spawn-sleeper", pidfile] => match child("sleep").spawn() {
             Ok(c) => done(std::fs::write(pidfile, c.id().to_string())),
@@ -448,6 +460,24 @@ fn breakaway_from_the_job_is_refused() {
         "control: a child starts in the job"
     );
     assert_eq!(run(&s.spec, "breakaway"), ACCESS_DENIED);
+}
+
+#[test]
+fn the_job_memory_bound_holds() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(
+        run(&s.spec, "alloc|256"),
+        0,
+        "control: 256 MiB without a bound"
+    );
+    let bounded = WindowsLimits {
+        job_memory_bytes: Some(64 << 20),
+        ..WindowsLimits::default()
+    };
+    assert_ne!(run_with(&s.spec, "alloc|256", &bounded), 0, "64 MiB bound");
 }
 
 #[test]
