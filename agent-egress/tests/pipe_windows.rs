@@ -57,6 +57,27 @@ fn probe(op: &str) -> i32 {
                 96
             }
         }
+        // Reads until the end: 0 when the bridge passes the relay's `bye` and then its close.
+        ["pipe-eof", path] => {
+            let p = match Overlapped::open(path) {
+                Ok(p) => p,
+                Err(e) => return code(e),
+            };
+            let mut got = Vec::new();
+            let mut b = [0u8; 64];
+            loop {
+                match p.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&b[..n]),
+                    Err(e) => return code(e),
+                }
+            }
+            if got == b"bye" {
+                0
+            } else {
+                94
+            }
+        }
         ["pipe-serve", path] => {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -198,6 +219,35 @@ fn the_sessions_container_reaches_the_relay_through_the_pipe() {
     let bridge =
         PipeBridge::start(&leaf("a"), &c.sid_string().expect("sid"), relay()).expect("bridge");
     assert_eq!(run_in(c, &s.spec, &format!("pipe|{}", bridge.path())), 0);
+}
+
+/// A stand-in relay that says `bye` and closes at once.
+fn closing_relay() -> SocketAddr {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let a = l.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let _ = s.write_all(b"bye");
+        }
+    });
+    a
+}
+
+#[test]
+fn the_relay_closing_ends_the_agents_connection() {
+    if !available() {
+        return;
+    }
+    let s = session();
+    let c = wsb::session_container("pipe-eof").expect("container");
+    let bridge = PipeBridge::start(&leaf("e"), &c.sid_string().expect("sid"), closing_relay())
+        .expect("bridge");
+    // A bridge that kept the pipe open would leave the probe waiting until the 90 s bound.
+    assert_eq!(
+        run_in(c, &s.spec, &format!("pipe-eof|{}", bridge.path())),
+        0
+    );
 }
 
 #[test]
