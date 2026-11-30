@@ -62,6 +62,13 @@ impl CapsuleSource {
             std::fs::read(dir.join(rel))
                 .map_err(|e| AgentError::Capsule(format!("read {rel}: {}", e.kind())))
         };
+        // Optional files: absent is fine, but any other read error stops (a signing tool must
+        // never sign a capsule with a file silently dropped).
+        let optional = |rel: &str| match std::fs::read(dir.join(rel)) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(AgentError::Capsule(format!("read {rel}: {}", e.kind()))),
+        };
         let manifest_toml = String::from_utf8(read("manifest.toml")?)
             .map_err(|_| AgentError::Capsule("manifest.toml is not UTF-8".to_string()))?;
         let files = |sub: &str| -> Result<BTreeMap<String, Vec<u8>>, AgentError> {
@@ -79,9 +86,9 @@ impl CapsuleSource {
         };
         Ok(CapsuleSource {
             manifest_toml,
-            wit: read("wit/world.wit").unwrap_or_default(),
+            wit: optional("wit/world.wit")?,
             wasm: read("capsule.wasm")?,
-            procedure: read("procedure.md").unwrap_or_default(),
+            procedure: optional("procedure.md")?,
             gherkin: files("gherkin")?,
             specs: files("specs")?,
         })

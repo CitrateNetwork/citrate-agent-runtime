@@ -36,6 +36,7 @@ const PQ_SEED_LEN: usize = 32;
 /// owner-only). Returns the public key.
 pub fn create_pq_seed_file(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Write;
+    owner_only_platform()?;
     let (key, pk) =
         PqSigningKey::generate(PQ_ALG, &mut OsRng).map_err(|e| format!("keygen: {e:?}"))?;
     let seed = key.export_seed();
@@ -52,15 +53,32 @@ pub fn create_pq_seed_file(path: &Path) -> Result<Vec<u8>, String> {
             e.kind()
         )
     })?;
-    f.write_all(&seed)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| format!("the seed file cannot be written: {}", e.kind()))?;
+    if let Err(e) = f.write_all(&seed).and_then(|_| f.sync_all()) {
+        // A partial seed file would block a retry (and load refuses it): remove it.
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("the seed file cannot be written: {}", e.kind()));
+    }
     Ok(pk)
+}
+
+/// Seed files rely on owner-only Unix modes; elsewhere (Windows ACLs) the tool refuses to run.
+/// The ceremony runs keygen and pack on macOS or Linux.
+fn owner_only_platform() -> Result<(), String> {
+    if cfg!(unix) {
+        Ok(())
+    } else {
+        Err("seed files need owner-only Unix modes: run this tool on macOS or Linux".into())
+    }
 }
 
 /// Load the ML-DSA-65 key from its seed file. Refuses a symlink, a file group or others can
 /// read (Unix), a length other than 32 bytes and an all-zero seed.
+///
+/// The symlink check and the open are two calls; an attacker who can swap the path between
+/// them already controls the ceremony machine's files (an O_NOFOLLOW open would need libc).
 pub fn load_pq_seed_file(path: &Path) -> Result<(PqSigningKey, Vec<u8>), String> {
+    owner_only_platform()?;
     let link = std::fs::symlink_metadata(path)
         .map_err(|e| format!("the seed file cannot be read: {}", e.kind()))?;
     if !link.file_type().is_file() {
