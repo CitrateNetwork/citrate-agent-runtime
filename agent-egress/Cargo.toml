@@ -14,3 +14,5 @@ getrandom = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+# The live Linux test runs the forwarder under the real agent sandbox.
+citrate-agent-shell = { path = "../agent-shell" }
