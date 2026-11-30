@@ -174,20 +174,17 @@ fn connect_via(p: &EgressProxy, target: &str, creds: Option<&str>) -> (u16, TcpS
     }
     req.push_str("\r\n");
     s.write_all(req.as_bytes()).expect("send");
-    let mut r = BufReader::new(s.try_clone().expect("clone"));
-    let mut line = String::new();
-    r.read_line(&mut line).expect("status line");
-    let code = line
+    // Byte by byte, so nothing after the head (a host that speaks first) is read here.
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+        head.push(b[0]);
+    }
+    let code = String::from_utf8_lossy(&head)
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
-    loop {
-        let mut h = String::new();
-        if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
-            break;
-        }
-    }
     (code, s)
 }
 
@@ -543,7 +540,11 @@ fn one_way_traffic_keeps_the_tunnel_open() {
     let start = Instant::now();
     let closed = matches!(s.read(&mut buf), Ok(0));
     assert!(closed, "an idle tunnel is closed");
-    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
     let rec = records.wait_for(1)[0].clone();
     assert_eq!((rec.decision, rec.bytes_in), (Decision::Allowed, 100));
 }
