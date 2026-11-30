@@ -287,6 +287,37 @@ fn build_acl(list: &[Vec<u8>]) -> io::Result<Vec<u64>> {
     Ok(buf)
 }
 
+/// ACE types that grant access and carry a SID somewhere this code does not parse
+/// (`ACCESS_ALLOWED_OBJECT`, `ACCESS_ALLOWED_CALLBACK`, `ACCESS_ALLOWED_CALLBACK_OBJECT`).
+const UNPARSED_ALLOW_TYPES: [u8; 3] = [5, 9, 11];
+
+/// The ACEs an isolated object keeps: every one, inherited ones made explicit and in the same
+/// order, except those whose SID `names` matches. Fails closed on an allow ACE whose SID this
+/// code cannot read, since it might name the container.
+fn cut_off(list: Vec<Vec<u8>>, names: impl Fn(&[u8]) -> bool) -> io::Result<Vec<Vec<u8>>> {
+    if list.iter().any(|a| UNPARSED_ALLOW_TYPES.contains(&a[0])) {
+        return Err(io::Error::other(
+            "the object's ACL holds an allow entry of a kind the sandbox cannot check",
+        ));
+    }
+    Ok(list
+        .into_iter()
+        .filter(|a| !ace_sid(a).is_some_and(&names))
+        .map(|mut a| {
+            a[1] &= !(INHERITED_ACE as u8);
+            a
+        })
+        .collect())
+}
+
+/// `path` itself (not what it points to) is a symbolic link, a junction or another reparse point.
+fn is_reparse_point(path: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let m = std::fs::symlink_metadata(path)?;
+    Ok(m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
 /// An object whose DACL was replaced for the session, and what to put back.
 struct Isolated {
     path: Vec<u16>,
@@ -393,6 +424,14 @@ impl Container {
     /// application packages. With `read`, the container may still read (and run) it. Children of
     /// a folder inherit the result.
     fn isolate(&mut self, path: &Path, read: bool) -> io::Result<()> {
+        // The DACL calls below resolve links, so a link here would hand the target's access to
+        // the container: refuse links and every other reparse point.
+        if is_reparse_point(path)? {
+            return Err(io::Error::other(format!(
+                "{} is a link or reparse point; it cannot be protected",
+                path.display()
+            )));
+        }
         let p = wide(plain_path(path).as_os_str());
         let (dacl, sd) = read_dacl(&p)?;
         let mut control = 0u16;
@@ -413,14 +452,7 @@ impl Container {
             was_protected: control & SE_DACL_PROTECTED != 0,
             explicit: list.iter().filter(|a| !inherited(a)).cloned().collect(),
         });
-        let mut kept: Vec<Vec<u8>> = list
-            .into_iter()
-            .filter(|a| !ace_sid(a).is_some_and(|s| self.names_container(s)))
-            .map(|mut a| {
-                a[1] &= !(INHERITED_ACE as u8);
-                a
-            })
-            .collect();
+        let mut kept = cut_off(list, |s| self.names_container(s))?;
         if read {
             let flags = if path.is_dir() { OI_CI } else { 0 };
             let size = 8 + self.sid_bytes.len();
@@ -1144,7 +1176,7 @@ pub fn spawn_agent(
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
     spec.validate()?;
-    if spec.egress_port.is_some() {
+    if spec.egress_port.is_some() || spec.egress_bridge.is_some() {
         return Err(
             "refused: the egress relay has no channel into the Windows sandbox yet".to_string(),
         );
@@ -1332,6 +1364,40 @@ mod tests {
         let mut long = acl.clone();
         long[10] = 40;
         assert!(parse_aces(&long, 1).is_err(), "an ACE past the end");
+    }
+
+    #[test]
+    fn isolation_drops_container_aces_and_refuses_what_it_cannot_read() {
+        let ace = |t: u8, flags: u8, sid: &[u8]| {
+            let mut a = vec![t, flags];
+            a.extend(((8 + sid.len()) as u16).to_le_bytes());
+            a.extend(READ_MASK.to_le_bytes());
+            a.extend(sid);
+            a
+        };
+        let mine = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let other = [1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0];
+        let list = vec![
+            ace(1, 0, &other),
+            ace(0, INHERITED_ACE as u8, &mine),
+            ace(0, INHERITED_ACE as u8, &ALL_PACKAGES[0]),
+            ace(0, INHERITED_ACE as u8, &other),
+        ];
+        let kept = cut_off(list, |s| s == mine || ALL_PACKAGES.iter().any(|a| s == a)).expect("ok");
+        assert_eq!(
+            kept.len(),
+            2,
+            "the container's and all packages' ACEs are gone"
+        );
+        assert!(
+            kept.iter().all(|a| a[1] & INHERITED_ACE as u8 == 0),
+            "made explicit"
+        );
+        assert_eq!(kept[0][0], 1, "order kept: the deny first");
+        for t in UNPARSED_ALLOW_TYPES {
+            let r = cut_off(vec![ace(t, 0, &other)], |_| false);
+            assert!(r.is_err(), "allow type {t} fails closed");
+        }
     }
 
     #[test]

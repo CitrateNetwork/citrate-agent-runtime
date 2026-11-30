@@ -262,6 +262,11 @@ jobs:
           CITRATE_REQUIRE_BWRAP: "1"
           CITRATE_ROOT_SECRET: /opt/citrate-ci/secret
         run: cargo test -p citrate-agent-shell --locked
+      - name: cargo test (agent egress through the Linux sandbox, bwrap required)
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_BWRAP: "1"
+        run: cargo test -p citrate-agent-egress --test sandbox_linux --locked
 
   hic-terminology:
     name: HIC terminology guard (public-claims accuracy)

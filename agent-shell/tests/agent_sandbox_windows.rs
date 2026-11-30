@@ -210,6 +210,7 @@ fn spec_for(base: &Path, read_roots: Vec<PathBuf>, deny_roots: Vec<PathBuf>) -> 
         deny_roots,
         cwd: base.join("wt"),
         egress_port: None,
+        egress_bridge: None,
     }
 }
 
@@ -390,6 +391,59 @@ fn no_direct_network_from_the_sandbox() {
     assert!(
         l.accept().is_err(),
         "no connection from the sandbox was queued"
+    );
+}
+
+#[test]
+fn a_hard_link_does_not_reopen_a_protected_file() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    std::fs::create_dir(s.base.join("wt\\vault")).expect("mkdir");
+    std::fs::write(s.base.join("wt\\vault\\key.txt"), "TOPSECRET").expect("w");
+    std::fs::hard_link(
+        s.base.join("wt\\vault\\key.txt"),
+        s.base.join("wt\\key-link.txt"),
+    )
+    .expect("hard link");
+    let mut spec = s.spec.clone();
+    spec.deny_roots = vec![s.base.join("wt\\vault")];
+    assert_eq!(
+        run(&spec, &format!("read|{}", s.p("wt\\key-link.txt"))),
+        ACCESS_DENIED,
+        "one security descriptor whatever the link"
+    );
+}
+
+#[test]
+fn a_linked_git_name_is_refused_not_followed() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    // A junction named `.git` in the worktree, pointing outside every grant.
+    let st = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(s.base.join("wt\\.git"))
+        .arg(s.base.join("outside"))
+        .status()
+        .expect("mklink");
+    assert!(st.success(), "junction created");
+    let before = sddl(&s.base.join("outside"));
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &s.spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &WindowsLimits::default(),
+    );
+    assert!(r.is_err(), "refused before anything starts");
+    assert_eq!(
+        before,
+        sddl(&s.base.join("outside")),
+        "the junction's target is left as it was"
     );
 }
 
