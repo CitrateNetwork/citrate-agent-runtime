@@ -28,6 +28,13 @@ pub trait PublicKeyRegistry: Send + Sync {
     /// Returns `None` for `Workspace` — workspace-tier verification is
     /// handled by the dual-approval flow, not this trait.
     fn publisher_key_for(&self, tier: SigningTier) -> Option<&[u8; 32]>;
+
+    /// L9-WP18: the pinned ML-DSA-65 publisher key for `tier`, if any. A pinned key
+    /// makes the capsule's dual signature mandatory
+    /// ([`crate::capsule::pq_sig::verify_pinned`]). Default: none pinned.
+    fn pq_publisher_key_for(&self, _tier: SigningTier) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Static, compile-time-known registry. Useful for tests and for the
