@@ -34,6 +34,7 @@ pub mod personas;
 pub mod planner;
 pub mod retrieval;
 pub mod skills;
+pub mod tool_search;
 pub mod verifiers_tooling;
 pub mod workflows;
 
@@ -933,6 +934,15 @@ pub fn run_turn_with(
         s.open();
     }
     let _close_steer = CloseSteer(steer);
+    let selector = opts
+        .selector
+        .as_deref()
+        .unwrap_or(&KeywordSelector as &dyn ToolSelector);
+    // L1-WP17: a window of 16k tokens or less gets the meta tools and progressive disclosure.
+    let small_window = tool_search::applies(
+        opts.budget.as_ref().map(|(b, _)| b.max_context_tokens),
+        tools.specs(),
+    );
     for step in 1..=cfg.max_steps {
         if stop.is_stopped() {
             return finish(sink, RunOutcome::Stopped);
@@ -945,17 +955,19 @@ pub fn run_turn_with(
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(Message::system(system_prompt.clone()));
         messages.extend(history.iter().cloned());
-        let offered = offered_tools(
-            tools.specs(),
-            history,
-            user,
-            opts.max_tools_per_request,
-            &opts.pinned_tools,
-            opts.selector
-                .as_deref()
-                .unwrap_or(&KeywordSelector as &dyn ToolSelector),
-            opts.max_tools_total,
-        );
+        let offered = if small_window {
+            tool_search::offered_small(tools.specs(), history, user, &opts.pinned_tools, selector)
+        } else {
+            offered_tools(
+                tools.specs(),
+                history,
+                user,
+                opts.max_tools_per_request,
+                &opts.pinned_tools,
+                selector,
+                opts.max_tools_total,
+            )
+        };
         if let Some((budget, counter)) = &opts.budget {
             let tool_tokens = counter.count(&serde_json::to_string(&offered).unwrap_or_default());
             let inner = ContextBudget {
@@ -1029,8 +1041,32 @@ pub fn run_turn_with(
             if stop.is_stopped() {
                 return finish(sink, RunOutcome::Stopped);
             }
-            let spec = tools.spec(&call.name);
             let over_cap = i as u32 >= cfg.max_tool_calls_per_step;
+            // L1-WP17: the loop answers a meta call itself from the session's specs; no host (and
+            // so no core gate) sees it, and it changes nothing.
+            if small_window && !over_cap && tool_search::is_meta(&call.name) {
+                let outcome = match tool_search::answer(call, tools.specs(), selector) {
+                    Ok(text) => ToolOutcome::Ok(text),
+                    Err(why) => ToolOutcome::Error(why),
+                };
+                sink.emit(Event::ToolCall {
+                    step,
+                    call: call.clone(),
+                    host: Some(HostKind::Sidecar),
+                    hic: None,
+                    hic_reason: None,
+                });
+                let content = outcome.to_content();
+                sink.emit(Event::ToolResult {
+                    step,
+                    call_id: call.id.clone(),
+                    status: outcome.status(),
+                    content: content.clone(),
+                });
+                history.push(Message::tool_result(&call.id, content));
+                continue;
+            }
+            let spec = tools.spec(&call.name);
             let host = spec.and_then(|s| tools.host(s.host));
             // Decide refusal BEFORE announcing the call: a `tool_call` event names a host only when
             // this loop will dispatch it, so a remote host acting on those events (core) never runs
