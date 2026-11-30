@@ -77,6 +77,8 @@
 //! synchronous, dependency-light library.
 
 pub mod agent_sandbox;
+#[cfg(windows)]
+pub mod agent_sandbox_windows;
 mod git_state;
 pub mod sandbox;
 #[cfg(windows)]
