@@ -45,7 +45,8 @@
 //!
 //! Known limit (measured): a capability-less AppContainer cannot open the null device (`NUL`),
 //! so a program that opens it fails inside the sandbox. Git does so at every start, so git does
-//! not run inside it yet; how HIC-3 on Windows gets a working git is an open decision.
+//! not run inside it. Decided for 0.6.0: on Windows git runs in Core only, and a sandboxed tool
+//! that needs git or the null device is refused with a clear message (L2-WP11b part 1d).
 //!
 //! Not covered yet (later parts of L2-WP11b): the egress relay channel (a named pipe, ADR decision
 //! 3; until then the agent has no network at all), the per-command
