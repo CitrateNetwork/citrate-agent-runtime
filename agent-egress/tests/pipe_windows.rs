@@ -251,6 +251,46 @@ fn the_relay_closing_ends_the_agents_connection() {
     );
 }
 
+/// Review B1: every instance in use is a passing state, not the end of the bridge.
+#[test]
+fn the_bridge_survives_every_instance_being_in_use() {
+    if !available() {
+        return;
+    }
+    let c = wsb::session_container("pipe-cap").expect("container");
+    let bridge =
+        PipeBridge::start(&leaf("f"), &c.sid_string().expect("sid"), relay()).expect("bridge");
+    // This process owns the pipe, so it may open it too: take every instance.
+    let max = citrate_agent_egress::MAX_RELAYS;
+    let mut held = Vec::new();
+    let t0 = std::time::Instant::now();
+    while held.len() < max {
+        match Overlapped::open(bridge.path()) {
+            Ok(p) => held.push(p),
+            Err(_) if t0.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("only {} of {max} instances opened: {e}", held.len()),
+        }
+    }
+    let busy = Overlapped::open(bridge.path());
+    assert!(busy.is_err(), "the cap holds");
+    assert!(bridge.is_running(), "a full bridge is still running");
+    drop(held);
+    // A new connection reaches the relay once instances are free again.
+    let p = Overlapped::open_waiting(bridge.path(), Duration::from_secs(30)).expect("open");
+    p.write_all(b"ping").expect("ping");
+    let mut b = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        let n = p.read(&mut b[got..]).expect("read");
+        assert_ne!(n, 0, "the relay answered");
+        got += n;
+    }
+    assert_eq!(&b, b"pong");
+    assert!(bridge.is_running());
+}
+
 #[test]
 fn another_sessions_container_cannot_open_the_pipe() {
     if !available() {

@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -44,8 +45,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -169,6 +170,28 @@ impl Overlapped {
         Ok(Overlapped {
             handle: unsafe { OwnedHandle::from_raw_handle(h as RawHandle) },
         })
+    }
+}
+
+impl Overlapped {
+    /// [`Overlapped::open`], waiting up to `within` while every instance is in use.
+    pub fn open_waiting(path: &str, within: Duration) -> io::Result<Overlapped> {
+        let end = std::time::Instant::now() + within;
+        loop {
+            match Overlapped::open(path) {
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    let left = end.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(e);
+                    }
+                    let w = wide(path);
+                    let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+                    // SAFETY: `w` is NUL-terminated; the wait is bounded.
+                    unsafe { WaitNamedPipeW(w.as_ptr(), ms) };
+                }
+                r => return r,
+            }
+        }
     }
 }
 
@@ -326,17 +349,31 @@ impl PipeBridge {
                     if stopping.load(Ordering::SeqCst) {
                         break;
                     }
-                    next = instance(&p, &sddl, false).ok();
-                    if connected.is_err() {
-                        continue;
+                    // Serve this connection first: at the instance cap the next instance can only
+                    // be made once some connection has ended.
+                    if connected.is_ok() {
+                        let _ = std::thread::Builder::new()
+                            .name("citrate-egress-pipe-conn".into())
+                            .spawn(move || {
+                                if let Ok(t) = TcpStream::connect_timeout(&relay, CONNECT_TIMEOUT) {
+                                    splice(server, t);
+                                }
+                            });
                     }
-                    let _ = std::thread::Builder::new()
-                        .name("citrate-egress-pipe-conn".into())
-                        .spawn(move || {
-                            if let Ok(t) = TcpStream::connect_timeout(&relay, CONNECT_TIMEOUT) {
-                                splice(server, t);
+                    // All instances in use is a normal, passing state: wait for one to end. Any
+                    // other failure ends the bridge (no route, never an open one).
+                    next = loop {
+                        if stopping.load(Ordering::SeqCst) {
+                            break None;
+                        }
+                        match instance(&p, &sddl, false) {
+                            Ok(i) => break Some(i),
+                            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                                std::thread::sleep(Duration::from_millis(50));
                             }
-                        });
+                            Err(_) => break None,
+                        }
+                    };
                 }
                 alive.store(false, Ordering::SeqCst);
             })?;
@@ -376,11 +413,13 @@ pub fn forward_loopback_to_pipe(listener: TcpListener, pipe: &str) {
         let pipe = pipe.to_string();
         let _ = std::thread::Builder::new()
             .name("citrate-egress-forward".into())
-            .spawn(move || match Overlapped::open(&pipe) {
-                Ok(p) => splice(p, client),
-                Err(_) => {
-                    let _ = client.shutdown(Shutdown::Both);
-                }
-            });
+            .spawn(
+                move || match Overlapped::open_waiting(&pipe, CONNECT_TIMEOUT) {
+                    Ok(p) => splice(p, client),
+                    Err(_) => {
+                        let _ = client.shutdown(Shutdown::Both);
+                    }
+                },
+            );
     }
 }
