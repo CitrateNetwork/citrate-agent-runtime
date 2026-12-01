@@ -12,7 +12,20 @@ citrate-agent-guard = { path = "../agent-guard" }
 base64 = "0.22"
 getrandom = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Same crate and version agent-shell already locks (L2-WP11b: the named-pipe bridge).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
-tempfile = "3"
-# The live Linux test runs the forwarder under the real agent sandbox.
+# The live Linux and Windows tests run the forwarder (and the pipe's client) inside the real agent
+# sandbox.
 citrate-agent-shell = { path = "../agent-shell" }
+tempfile = "3"

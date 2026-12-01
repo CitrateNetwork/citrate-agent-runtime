@@ -24,7 +24,9 @@
 //! private key. Tests use a deterministic seed.
 
 use crate::capsule::archive::{self, ArchiveContents};
+use crate::capsule::pq_sig;
 use crate::error::AgentError;
+use citrate_pqc::sig::DualSignature;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -61,6 +63,30 @@ pub struct CapsuleSource {
 /// 4. Write a reproducible Zstd-compressed tar (entry order sorted,
 ///    mtimes pinned to epoch 0, mode 0644).
 pub fn pack(source: &CapsuleSource, signing_key: &SigningKey) -> Result<Vec<u8>, AgentError> {
+    pack_inner(source, signing_key, None)
+}
+
+/// L9-WP18: a signed `.cps` that also carries `SIGNATURES/publisher.dual`, the
+/// Ed25519 + ML-DSA-65 dual signature over [`pq_sig::message`]`(content_hash)`.
+/// `dual_signer` is the release tool's signer (citrate-pqc `sign_dual` with the
+/// ceremony keys; test keys in tests): it receives the message and returns the
+/// signature, so no signing code links into the runtime. The classical
+/// `publisher.sig` is written exactly as [`pack`] writes it.
+pub fn pack_dual(
+    source: &CapsuleSource,
+    signing_key: &SigningKey,
+    dual_signer: &dyn Fn(&[u8]) -> Result<DualSignature, AgentError>,
+) -> Result<Vec<u8>, AgentError> {
+    pack_inner(source, signing_key, Some(dual_signer))
+}
+
+type DualSigner<'a> = &'a dyn Fn(&[u8]) -> Result<DualSignature, AgentError>;
+
+fn pack_inner(
+    source: &CapsuleSource,
+    signing_key: &SigningKey,
+    dual_signer: Option<DualSigner<'_>>,
+) -> Result<Vec<u8>, AgentError> {
     // 1. content_hash over the body + the manifest (prior-003). The manifest's
     //    self-referential content_hash field is zeroed by compute_content_hash,
     //    so passing the placeholder source manifest here yields the SAME hash the
@@ -96,6 +122,13 @@ pub fn pack(source: &CapsuleSource, signing_key: &SigningKey) -> Result<Vec<u8>,
         entries.push((p.clone(), b.clone()));
     }
     entries.push(("SIGNATURES/publisher.sig".to_string(), sig.to_vec()));
+    if let Some(signer) = dual_signer {
+        let dual = signer(&pq_sig::message(&content_hash))?;
+        entries.push((
+            format!("SIGNATURES/{}", pq_sig::CAPSULE_DUAL_SIG_FILE),
+            pq_sig::encode(&dual),
+        ));
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut tar_buf = Vec::new();
