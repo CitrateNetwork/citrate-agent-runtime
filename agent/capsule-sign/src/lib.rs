@@ -7,8 +7,8 @@
 //!   not a symlink), checking the mode on the open handle.
 //! - [`pack_fleet_dual`]: packs every capsule under a directory with BOTH the classical
 //!   `publisher.sig` and the dual `publisher.dual` (`pack::pack_dual`), then re-verifies each
-//!   written `.cps` under the Ed25519 key and the PQ key that will be pinned, so a wrong seed or
-//!   key stops the run before anything ships.
+//!   staged `.cps` under the Ed25519 key and the PQ key that will be pinned, so a wrong seed or
+//!   key stops the run before any archive is written.
 //!
 //! Signing code lives only in this crate (citrate-pqc `sign`); the runtime links `sig` (verify).
 //! Seeds are held in `Zeroizing` buffers and never printed.
@@ -110,8 +110,9 @@ pub fn load_pq_seed_file(path: &Path) -> Result<(PqSigningKey, Vec<u8>), String>
 }
 
 /// Pack every capsule directory under `capsules_dir` (one with `manifest.toml` and
-/// `capsule.wasm`) into `<dir>/<name>.cps` with both signatures, and re-verify each under
-/// the Ed25519 key of `ed_seed` and `pq_pk`. Returns the packed names, sorted.
+/// `capsule.wasm`) into `<dir>/<name>.cps` with both signatures. Verify the complete fleet
+/// under the Ed25519 key of `ed_seed` and `pq_pk` before writing any archive. Returns the
+/// packed names, sorted.
 pub fn pack_fleet_dual(
     capsules_dir: &Path,
     ed_seed: &[u8; 32],
@@ -131,7 +132,7 @@ pub fn pack_fleet_dual(
         sign_dual(ed_seed, pq, msg, &mut OsRng)
             .map_err(|e| AgentError::Capsule(format!("dual signing failed: {e:?}")))
     };
-    let mut names = Vec::new();
+    let mut capsule_dirs = Vec::new();
     let entries = std::fs::read_dir(capsules_dir)
         .map_err(|e| format!("read {}: {}", capsules_dir.display(), e.kind()))?;
     for entry in entries {
@@ -140,10 +141,27 @@ pub fn pack_fleet_dual(
         let ty = entry
             .file_type()
             .map_err(|e| format!("read {}: {}", dir.display(), e.kind()))?;
+        if ty.is_symlink() {
+            return Err(format!(
+                "{}: top-level symlink is not a capsule",
+                dir.display()
+            ));
+        }
         if !ty.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        capsule_dirs.push((name, dir));
+    }
+    if capsule_dirs.is_empty() {
+        return Err(format!(
+            "{}: no capsule directories",
+            capsules_dir.display()
+        ));
+    }
+    capsule_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut staged = Vec::with_capacity(capsule_dirs.len());
+    for (name, dir) in capsule_dirs {
         if !dir.join("manifest.toml").is_file() || !dir.join("capsule.wasm").is_file() {
             return Err(format!(
                 "{name}: capsule directory needs manifest.toml and capsule.wasm"
@@ -153,10 +171,13 @@ pub fn pack_fleet_dual(
         let cps = pack_dual(&source, &ed, &signer).map_err(|e| format!("pack {name}: {e}"))?;
         Capsule::from_archive_verified(&cps[..], &registry)
             .map_err(|e| format!("{name} does not verify under the keys to be pinned: {e}"))?;
+        staged.push((name, dir, cps));
+    }
+    let mut names = Vec::with_capacity(staged.len());
+    for (name, dir, cps) in staged {
         std::fs::write(dir.join(format!("{name}.cps")), &cps)
             .map_err(|e| format!("write {name}.cps: {}", e.kind()))?;
         names.push(name);
     }
-    names.sort();
     Ok(names)
 }
