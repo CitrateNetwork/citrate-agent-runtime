@@ -686,6 +686,9 @@ pub struct Session {
     /// refused), and its MCP approval cards (present only for an HIC-aware client).
     mcp_offered: Option<Arc<HashMap<String, ToolSpec>>>,
     mcp_approvals: Option<Arc<crate::mcp_approvals::McpApprovals>>,
+    /// L1-WP07d: this session's own MCP servers (an ACP session's `mcpServers`), used in place of
+    /// the sidecar-wide host.
+    own_mcp: Option<Arc<McpHost>>,
     /// HGW-1: the cards for tainted effectful sidecar calls (present only for an HIC-aware app).
     actions: Option<Arc<ActionApprovals>>,
     /// HUP-S10.3: a scheduled run nobody watches; its taint is never cleared.
@@ -1677,6 +1680,18 @@ impl SessionManager {
     }
 
     pub fn create(&self, req: CreateSessionReq) -> Result<String, SessionError> {
+        self.create_with_mcp(req, None)
+    }
+
+    /// L1-WP07d: [`Self::create`] with the session's own MCP servers (an ACP session's
+    /// `mcpServers`), offered in place of the sidecar-wide host. `None`: the sidecar-wide host.
+    pub fn create_with_mcp(
+        &self,
+        req: CreateSessionReq,
+        own_mcp: Option<Arc<McpHost>>,
+    ) -> Result<String, SessionError> {
+        let own_mcp = own_mcp.filter(|h| !h.is_empty());
+        let mcp_src = own_mcp.clone().or_else(|| self.mcp.clone());
         validate_endpoint(&req.llm.base_url).map_err(SessionError::Invalid)?;
         if req.model.trim().is_empty() {
             return Err(SessionError::Invalid("model is required".into()));
@@ -1826,8 +1841,8 @@ impl SessionManager {
             specs.extend(FileTools::specs());
         }
         let mut mcp_offered = None;
-        let mcp_on = self.mcp.is_some() && host_sets.allows(HostSet::Mcp);
-        if let Some(mcp) = self.mcp.as_ref().filter(|_| mcp_on) {
+        let mcp_on = mcp_src.is_some() && host_sets.allows(HostSet::Mcp);
+        if let Some(mcp) = mcp_src.as_ref().filter(|_| mcp_on) {
             if let Some(t) = specs.iter().find(|t| McpHost::reserved(&t.name)) {
                 return Err(SessionError::Invalid(format!(
                     "the tool name '{}' is in the 'mcp__' namespace, which is reserved while MCP servers are configured",
@@ -2143,6 +2158,7 @@ impl SessionManager {
             decide_llm,
             mcp_offered,
             mcp_approvals,
+            own_mcp,
             actions,
             unattended: req.unattended,
             host_sets,
@@ -2301,9 +2317,10 @@ impl SessionManager {
             .search
             .clone()
             .filter(|_| sets.allows(HostSet::WebSearch));
-        let mcp_host = self
-            .mcp
+        let mcp_host = session
+            .own_mcp
             .clone()
+            .or_else(|| self.mcp.clone())
             .filter(|_| sets.allows(HostSet::Mcp))
             .map(|h| {
                 let mut t = McpToolHost::new(h, session.stop.clone());
@@ -2564,7 +2581,8 @@ impl SessionManager {
             return RunOutcome::Failed("a turn is already running in this session".into());
         }
         let registry = self.registry_for(&s, None);
-        let origins = claim_origins(self.mcp.clone(), self.core_exe.clone());
+        let mcp = s.own_mcp.clone().or_else(|| self.mcp.clone());
+        let origins = claim_origins(mcp, self.core_exe.clone());
         let outcome = gated_chat_turn(
             &s,
             &registry,
