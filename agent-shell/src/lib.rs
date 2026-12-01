@@ -77,10 +77,14 @@
 //! synchronous, dependency-light library.
 
 pub mod agent_sandbox;
+#[cfg(windows)]
+pub mod agent_sandbox_windows;
 mod git_state;
 pub mod sandbox;
 #[cfg(windows)]
 mod win;
+#[cfg(all(test, windows))]
+mod windows_job_acceptance_tests;
 
 use sandbox::{Backend, SandboxMode, SandboxPolicy, SandboxSpec, SandboxSummary};
 use serde::Serialize;

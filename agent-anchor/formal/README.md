@@ -55,7 +55,7 @@ cd agent-anchor/formal
 | `Batch` allows the current day (`d <= clock`), so a record can join a day after its root is fixed | `RootCoversExactlyDay` |
 | `Batch` selects `day <= d` and drops the overlap guard | `NoDoubleAnchor` |
 | `ReBatch` overwrites the root instead of raising `Conflict` | `NoRebatchDifferentRoot` |
-| the incomplete branch also records a root | `IncompleteNeverAnchored` |
+| the incomplete branch also records a root (committed: `AnchorBatch_MutIncompleteRoot.cfg`; until 2026-11-30 the invariant read only `history`, so a root kept in the ledger entry got through) | `IncompleteNeverAnchored` |
 | `prove` builds the tree over every retained record, not the day's | `BatchedHaveValidProof` |
 | `prove` skips the root comparison (always `valid`) | `ProofsSound` |
 | no fairness on `Batch` | `EveryRecordEventuallyBatchedOrReported` |
