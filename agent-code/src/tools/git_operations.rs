@@ -33,6 +33,7 @@ async fn run_git(
     let output = tokio::time::timeout(
         Duration::from_millis(GIT_TIMEOUT_MS),
         tokio::process::Command::new("git")
+            .kill_on_drop(true)
             .args(args)
             .current_dir(workspace)
             .env_clear()

@@ -285,6 +285,7 @@ impl AgentTool for ShellExec {
         // when `scratch_home` drops.
         let scratch_home = ScratchHome::create("citrate-shell-home-")?;
         let mut cmd = tokio::process::Command::new(&binary);
+        cmd.kill_on_drop(true);
         cmd.args(&args)
             .current_dir(&ctx.workspace_dir)
             .env_clear()
