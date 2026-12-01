@@ -134,15 +134,21 @@ pub fn pack_fleet_dual(
     let mut names = Vec::new();
     let entries = std::fs::read_dir(capsules_dir)
         .map_err(|e| format!("read {}: {}", capsules_dir.display(), e.kind()))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {}: {}", capsules_dir.display(), e.kind()))?;
         let dir = entry.path();
-        if !dir.is_dir()
-            || !dir.join("manifest.toml").exists()
-            || !dir.join("capsule.wasm").exists()
-        {
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("read {}: {}", dir.display(), e.kind()))?;
+        if !ty.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !dir.join("manifest.toml").is_file() || !dir.join("capsule.wasm").is_file() {
+            return Err(format!(
+                "{name}: capsule directory needs manifest.toml and capsule.wasm"
+            ));
+        }
         let source = CapsuleSource::from_dir(&dir).map_err(|e| format!("{name}: {e}"))?;
         let cps = pack_dual(&source, &ed, &signer).map_err(|e| format!("pack {name}: {e}"))?;
         Capsule::from_archive_verified(&cps[..], &registry)

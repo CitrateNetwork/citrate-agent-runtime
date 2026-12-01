@@ -73,14 +73,25 @@ impl CapsuleSource {
             .map_err(|_| AgentError::Capsule("manifest.toml is not UTF-8".to_string()))?;
         let files = |sub: &str| -> Result<BTreeMap<String, Vec<u8>>, AgentError> {
             let mut out = BTreeMap::new();
-            if let Ok(entries) = std::fs::read_dir(dir.join(sub)) {
-                for e in entries.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if e.path().is_file() {
-                        let rel = format!("{sub}/{name}");
-                        out.insert(rel.clone(), read(&rel)?);
-                    }
+            let entries = match std::fs::read_dir(dir.join(sub)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+                Err(e) => return Err(AgentError::Capsule(format!("read {sub}: {}", e.kind()))),
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| AgentError::Capsule(format!("read {sub}: {}", e.kind())))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = format!("{sub}/{name}");
+                let ty = entry
+                    .file_type()
+                    .map_err(|e| AgentError::Capsule(format!("read {rel}: {}", e.kind())))?;
+                if !ty.is_file() {
+                    return Err(AgentError::Capsule(format!(
+                        "read {rel}: expected a regular file"
+                    )));
                 }
+                out.insert(rel.clone(), read(&rel)?);
             }
             Ok(out)
         };
