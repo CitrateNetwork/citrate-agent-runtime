@@ -218,3 +218,53 @@ fn fleet_refuses_an_incomplete_capsule_directory() {
     let (pq, pq_pk) = load_pq_seed_file(&seed).unwrap();
     assert!(pack_fleet_dual(&caps, &ED_SEED, &pq, &pq_pk).is_err());
 }
+
+#[test]
+fn fleet_refuses_an_empty_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let caps = t.path().join("capsules");
+    std::fs::create_dir(&caps).unwrap();
+    let seed = t.path().join("pq.seed");
+    create_pq_seed_file(&seed).unwrap();
+    let (pq, pq_pk) = load_pq_seed_file(&seed).unwrap();
+    assert!(pack_fleet_dual(&caps, &ED_SEED, &pq, &pq_pk).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_refuses_a_top_level_symlink() {
+    let t = tempfile::tempdir().unwrap();
+    let caps = t.path().join("capsules");
+    fleet(&caps, &["alpha"]);
+    std::os::unix::fs::symlink(caps.join("alpha"), caps.join("alias")).unwrap();
+    let seed = t.path().join("pq.seed");
+    create_pq_seed_file(&seed).unwrap();
+    let (pq, pq_pk) = load_pq_seed_file(&seed).unwrap();
+    assert!(pack_fleet_dual(&caps, &ED_SEED, &pq, &pq_pk).is_err());
+    assert!(!caps.join("alpha/alpha.cps").exists());
+}
+
+#[test]
+fn fleet_does_not_write_any_capsule_if_a_later_one_is_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let caps = t.path().join("capsules");
+    fleet(&caps, &["alpha", "beta"]);
+    // Pick the last entry in this filesystem's iteration order so the old streaming
+    // implementation writes the first archive before discovering the incomplete one.
+    let order: Vec<_> = std::fs::read_dir(&caps)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(order.len(), 2);
+    std::fs::remove_file(caps.join(&order[1]).join("capsule.wasm")).unwrap();
+    let seed = t.path().join("pq.seed");
+    create_pq_seed_file(&seed).unwrap();
+    let (pq, pq_pk) = load_pq_seed_file(&seed).unwrap();
+    assert!(pack_fleet_dual(&caps, &ED_SEED, &pq, &pq_pk).is_err());
+    for name in &order {
+        assert!(
+            !caps.join(name).join(format!("{name}.cps")).exists(),
+            "a failed fleet must not leave a partial release archive"
+        );
+    }
+}
