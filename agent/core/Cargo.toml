@@ -70,7 +70,7 @@ ed25519-dalek = { version = "2.1", features = ["std"] }
 # L9-WP18: capsule dual signatures (Ed25519 + ML-DSA-65, FIPS 204), verify only.
 # `sign` is enabled for tests alone (dev-dependency below): the runtime never signs.
 # Rule 12: the citrate-federation [[drift]] row (agent-runtime -> citrate-pqc) lands first.
-citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc.git", rev = "d5327a87ba7795c1fc6fc6414be65cc174a1a5a9", default-features = false, features = ["sig"] }
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc.git", rev = "e77478f91f075fe54640a237ec205988015f6312", default-features = false, features = ["sig"] }
 
 # CIT-AGENT-3c — wasmtime engine + per-capsule linker.
 # REM-12 (2026-05-23 sprint): bumped 26 → 45 to close the F-04 cluster.
@@ -135,7 +135,7 @@ citrate-agent-anchor = { path = "../../agent-anchor" }
 
 [dev-dependencies]
 # L9-WP18: test keys and signing for the capsule dual-signature tests only.
-citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc.git", rev = "d5327a87ba7795c1fc6fc6414be65cc174a1a5a9", default-features = false, features = ["sig", "sign"] }
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc.git", rev = "e77478f91f075fe54640a237ec205988015f6312", default-features = false, features = ["sig", "sign"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 tokio = { version = "1", features = ["full", "test-util", "macros"] }
 # WAT → WASM at test time for the CIT-AGENT-3d component-instantiation

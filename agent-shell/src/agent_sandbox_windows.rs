@@ -61,9 +61,9 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
+    SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -150,6 +150,10 @@ pub struct WindowsLimits {
     pub max_processes: u32,
     /// Committed memory of the whole job, in bytes (`None`: no bound).
     pub job_memory_bytes: Option<usize>,
+    /// A folder (Core's, outside every session root) where every permission change is written
+    /// down, durably, before it is made; [`recover_journals`] undoes what a crash left behind.
+    /// `None`: no journal, so a crash mid-session leaves the changes in place.
+    pub journal: Option<PathBuf>,
 }
 
 impl Default for WindowsLimits {
@@ -157,6 +161,7 @@ impl Default for WindowsLimits {
         WindowsLimits {
             max_processes: 512,
             job_memory_bytes: None,
+            journal: None,
         }
     }
 }
@@ -321,6 +326,8 @@ struct Isolated {
 /// Dropping it puts every changed DACL back and deletes the profile.
 pub struct Container {
     name: Vec<u16>,
+    profile: String,
+    journal: Option<(PathBuf, File)>,
     sid: PSID,
     sid_bytes: Vec<u8>,
     granted: Vec<Vec<u16>>,
@@ -359,6 +366,8 @@ impl Container {
         };
         Ok(Container {
             name: w,
+            profile: name.to_string(),
+            journal: None,
             sid,
             sid_bytes,
             granted: Vec::new(),
@@ -369,7 +378,8 @@ impl Container {
     /// Adds one explicit allow ACE for the container SID on `path`, inherited inside a folder.
     fn grant(&mut self, path: &Path, mask: u32) -> io::Result<()> {
         let p = wide(plain_path(path).as_os_str());
-        // Recorded first, so a partial failure is still cleaned up.
+        // Recorded first (and journaled), so a partial failure or a crash is still cleaned up.
+        self.write_journal(serde_json::json!({ "grant": hex16(&p) }))?;
         self.granted.push(p.clone());
         let inherit = if path.is_dir() {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT
@@ -401,6 +411,26 @@ impl Container {
         // SAFETY: `new_dacl` was allocated by SetEntriesInAclW.
         unsafe { LocalFree(new_dacl.cast()) };
         r
+    }
+
+    /// The container SID as an `S-1-15-2-...` string.
+    pub fn sid_string(&self) -> io::Result<String> {
+        let mut out: *mut u16 = null_mut();
+        // SAFETY: `self.sid` is a valid SID; `out` receives a LocalAlloc'd string freed below.
+        if unsafe { ConvertSidToStringSidW(self.sid, &mut out) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `out` is a NUL-terminated UTF-16 string returned by the call above.
+        let s = unsafe {
+            let mut n = 0usize;
+            while *out.add(n) != 0 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(out, n))
+        };
+        // SAFETY: `out` was allocated by ConvertSidToStringSidW.
+        unsafe { LocalFree(out.cast()) };
+        Ok(s)
     }
 
     fn names_container(&self, sid: &[u8]) -> bool {
@@ -437,11 +467,17 @@ impl Container {
         unsafe { LocalFree(sd) };
         let list = list?;
         let inherited = |a: &Vec<u8>| u32::from(a[1]) & INHERITED_ACE != 0;
-        self.isolated.push(Isolated {
+        let saved = Isolated {
             path: p.clone(),
             was_protected: control & SE_DACL_PROTECTED != 0,
             explicit: list.iter().filter(|a| !inherited(a)).cloned().collect(),
-        });
+        };
+        self.write_journal(serde_json::json!({
+            "isolate": hex16(&saved.path),
+            "was_protected": saved.was_protected,
+            "explicit": saved.explicit.iter().map(|a| hex(a)).collect::<Vec<_>>(),
+        }))?;
+        self.isolated.push(saved);
         let mut kept = cut_off(list, |s| self.names_container(s))?;
         if read {
             let flags = if path.is_dir() { OI_CI } else { 0 };
@@ -462,6 +498,36 @@ impl Container {
 
     /// Removes every explicit ACE naming the container SID from `p`.
     fn revoke(&self, p: &[u16]) -> io::Result<()> {
+        revoke_sid(p, &self.sid_bytes)
+    }
+
+    /// Starts this session's journal in `dir`: a new file named after the profile, holding the
+    /// profile and SID, then one line per change, each synced to disk before the change is made.
+    fn open_journal(&mut self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}.journal", self.profile));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        self.journal = Some((path, f));
+        let sid = self.sid_string()?;
+        self.write_journal(serde_json::json!({ "profile": self.profile, "sid": sid }))
+    }
+
+    fn write_journal(&mut self, entry: serde_json::Value) -> io::Result<()> {
+        use std::io::Write as _;
+        let Some((_, f)) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        writeln!(f, "{entry}")?;
+        f.sync_data()
+    }
+}
+
+/// Removes every explicit ACE naming the SID `sid` (its bytes) from `p`.
+fn revoke_sid(p: &[u16], sid: &[u8]) -> io::Result<()> {
+    {
         let (dacl, sd) = read_dacl(p)?;
         let list = aces(dacl);
         // SAFETY: `sd` came from GetNamedSecurityInfoW; `dacl` pointed into it.
@@ -472,7 +538,7 @@ impl Container {
             .into_iter()
             .filter(|a| {
                 let inherited = u32::from(a[1]) & INHERITED_ACE != 0;
-                inherited || ace_sid(a) != Some(self.sid_bytes.as_slice())
+                inherited || ace_sid(a) != Some(sid)
             })
             .collect();
         if kept.len() == n {
@@ -481,7 +547,9 @@ impl Container {
         let acl = build_acl(&kept)?;
         write_dacl(p, acl.as_ptr().cast(), DACL_SECURITY_INFORMATION)
     }
+}
 
+impl Container {
     /// Puts an isolated object's own ACEs and inheritance back as they were.
     fn restore(i: &Isolated) -> io::Result<()> {
         let acl = build_acl(&i.explicit)?;
@@ -553,16 +621,17 @@ impl Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
+        let mut undone = true;
         let mut seen: Vec<&Vec<u16>> = Vec::new();
         for p in &self.granted {
             if !seen.contains(&p) {
                 seen.push(p);
-                let _ = self.revoke(p);
+                undone &= self.revoke(p).is_ok();
             }
         }
         // Later isolations of one object saw the earlier ones' result: undo in reverse.
         for i in self.isolated.iter().rev() {
-            let _ = Container::restore(i);
+            undone &= Container::restore(i).is_ok();
         }
         // SAFETY: `name` is NUL-terminated; `sid` came from CreateAppContainerProfile and is freed
         // exactly once here.
@@ -570,7 +639,145 @@ impl Drop for Container {
             DeleteAppContainerProfile(self.name.as_ptr());
             FreeSid(self.sid);
         }
+        // A journal is removed only once everything it lists is undone; otherwise the next
+        // `recover_journals` tries again.
+        if let Some((path, f)) = self.journal.take() {
+            drop(f);
+            if undone {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// A wide path (NUL included) as hex of its little-endian units: lossless for any Windows path.
+fn hex16(w: &[u16]) -> String {
+    hex(&w.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>())
+}
+
+fn unhex16(s: &str) -> Option<Vec<u16>> {
+    let b = unhex(s)?;
+    b.len().is_multiple_of(2).then(|| {
+        b.chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    })
+}
+
+/// One session's journal, read back.
+#[derive(Default)]
+struct Journal {
+    profile: String,
+    sid: Vec<u8>,
+    grants: Vec<Vec<u16>>,
+    isolated: Vec<Isolated>,
+}
+
+fn parse_journal(text: &str) -> Option<Journal> {
+    let mut j = Journal::default();
+    for (n, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            // A torn last line (the crash hit mid-write): that change was never made.
+            continue;
+        };
+        if n == 0 {
+            j.profile = v.get("profile")?.as_str()?.to_string();
+            j.sid = sid_bytes_of(v.get("sid")?.as_str()?)?;
+        } else if let Some(g) = v.get("grant").and_then(|g| g.as_str()) {
+            j.grants.push(unhex16(g)?);
+        } else if let Some(p) = v.get("isolate").and_then(|p| p.as_str()) {
+            j.isolated.push(Isolated {
+                path: unhex16(p)?,
+                was_protected: v.get("was_protected")?.as_bool()?,
+                explicit: v
+                    .get("explicit")?
+                    .as_array()?
+                    .iter()
+                    .map(|a| unhex(a.as_str()?))
+                    .collect::<Option<Vec<_>>>()?,
+            });
+        }
+    }
+    (!j.profile.is_empty()).then_some(j)
+}
+
+/// The bytes of an `S-1-15-2-...` SID string.
+fn sid_bytes_of(s: &str) -> Option<Vec<u8>> {
+    if !s.starts_with("S-1-15-2-") {
+        return None;
+    }
+    let w = wide(OsStr::new(s));
+    let mut sid: PSID = null_mut();
+    // SAFETY: `w` is NUL-terminated; `sid` is LocalAlloc'd and freed below.
+    if unsafe { ConvertStringSidToSidW(w.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+        return None;
+    }
+    // SAFETY: `sid` is a valid SID of GetLengthSid bytes.
+    let b = unsafe {
+        std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec()
+    };
+    // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+    unsafe { LocalFree(sid) };
+    Some(b)
+}
+
+/// Undoes what sessions that ended without cleaning up (a crash, a kill, a power loss) left
+/// behind, from their journals in `dir`: each grant is revoked, each protected object gets its
+/// own ACEs and inheritance back (last change first), the profile is deleted, and the journal is
+/// removed once all of that worked. Run it when Core starts, before any session. Returns how many
+/// journals were fully undone; one that could not be (or could not be read) stays for next time.
+pub fn recover_journals(dir: &Path) -> Result<usize, String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot read the sandbox journal folder: {e}")),
+    };
+    let mut done = 0;
+    for e in rd.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("journal") {
+            continue;
+        }
+        let Some(j) = std::fs::read_to_string(&path)
+            .ok()
+            .as_deref()
+            .and_then(parse_journal)
+        else {
+            continue;
+        };
+        let mut undone = true;
+        let mut seen: Vec<&Vec<u16>> = Vec::new();
+        for g in &j.grants {
+            if !seen.contains(&g) {
+                seen.push(g);
+                undone &= revoke_sid(g, &j.sid).is_ok();
+            }
+        }
+        for i in j.isolated.iter().rev() {
+            undone &= Container::restore(i).is_ok();
+        }
+        let name = wide(OsStr::new(&j.profile));
+        // SAFETY: `name` is NUL-terminated; deleting a profile that is already gone is harmless.
+        unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+        if undone && std::fs::remove_file(&path).is_ok() {
+            done += 1;
+        }
+    }
+    Ok(done)
 }
 
 fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
@@ -1152,6 +1359,34 @@ pub fn spawn_agent(
     env: &[(OsString, OsString)],
     limits: &WindowsLimits,
 ) -> Result<WindowsAgent, String> {
+    spawn_agent_in(
+        session_container(session)?,
+        spec,
+        program,
+        args,
+        env,
+        limits,
+    )
+}
+
+/// A new AppContainer for `session`, before anything is granted or started in it: the caller
+/// needs its SID ([`Container::sid_string`]) for objects the agent may open, such as the egress
+/// relay's pipe. Hand it to [`spawn_agent_in`]; dropping it unused deletes the profile.
+pub fn session_container(session: &str) -> Result<Container, String> {
+    detect().map_err(|e| format!("refused: {e}"))?;
+    Container::create(&profile_name(session))
+        .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))
+}
+
+/// [`spawn_agent`] in a container made by [`session_container`].
+pub fn spawn_agent_in(
+    mut c: Container,
+    spec: &AgentSandboxSpec,
+    program: &Path,
+    args: &[String],
+    env: &[(OsString, OsString)],
+    limits: &WindowsLimits,
+) -> Result<WindowsAgent, String> {
     spec.validate()?;
     if spec.egress_port.is_some() || spec.egress_bridge.is_some() {
         return Err(
@@ -1175,8 +1410,11 @@ pub fn spawn_agent(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
-    let mut c = Container::create(&profile_name(session))
-        .map_err(|e| format!("refused: cannot create the session's AppContainer: {e}"))?;
+    // The container came from `session_container`; its journal starts before any change.
+    if let Some(dir) = &limits.journal {
+        c.open_journal(dir)
+            .map_err(|e| format!("refused: cannot start the sandbox journal: {e}"))?;
+    }
     let apply = |c: &mut Container| -> io::Result<()> {
         let writes = spec.write_roots();
         for w in &writes {
@@ -1349,6 +1587,29 @@ mod tests {
             let r = cut_off(vec![ace(t, 0, &other)], |_| false);
             assert!(r.is_err(), "allow type {t} fails closed");
         }
+    }
+
+    #[test]
+    fn a_journal_reads_back_and_tolerates_a_torn_last_line() {
+        let w = wide(OsStr::new(r"C:\w"));
+        let p = hex16(&w);
+        let text = format!(
+            "{{\"profile\":\"citrate.agent.1\",\"sid\":\"S-1-15-2-1-2-3-4-5-6-7\"}}\n\
+             {{\"grant\":\"{p}\"}}\n\
+             {{\"isolate\":\"{p}\",\"was_protected\":false,\"explicit\":[\"0001\"]}}\n\
+             {{\"grant\":\"0"
+        );
+        let j = parse_journal(&text).expect("journal");
+        assert_eq!(j.profile, "citrate.agent.1");
+        assert!(!j.sid.is_empty());
+        assert_eq!(j.grants, vec![w.clone()]);
+        assert_eq!(j.isolated.len(), 1);
+        assert_eq!(j.isolated[0].explicit, vec![vec![0u8, 1]]);
+        assert!(
+            parse_journal("{\"grant\":\"00\"}").is_none(),
+            "no header, no journal"
+        );
+        assert_eq!(unhex16(&p), Some(w));
     }
 
     #[test]

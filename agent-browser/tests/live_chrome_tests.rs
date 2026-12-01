@@ -233,13 +233,8 @@ fn attach_needs_consent_per_session_and_per_origin() {
         return;
     };
     let (base, log) = common::serve_logged();
-    // Stand-in for the member's own Chrome, started with remote debugging on a known port.
-    let port = common::free_port();
-    let mut members_chrome = MembersChrome::start(&exe, port);
-    assert!(
-        wait_for(|| attach_ws_url(port, Duration::from_secs(1)).ok(), 20).is_some(),
-        "the stand-in Chrome listens on {port}"
-    );
+    // Stand-in for the member's own Chrome, started with remote debugging on.
+    let (mut members_chrome, port) = MembersChrome::start_listening(&exe);
 
     let svc = BrowserService::new(common::config(exe));
     // No consent, nothing contacted.
@@ -328,21 +323,31 @@ fn attach_needs_consent_per_session_and_per_origin() {
     );
 }
 
-/// A Chrome started the way a member would for attach mode: its own profile, a fixed
-/// remote-debugging port. Killed when dropped.
+/// A Chrome started the way a member would for attach mode: its own profile and remote
+/// debugging on. Killed when dropped.
 struct MembersChrome {
     child: std::process::Child,
     profile: std::path::PathBuf,
 }
 
 impl MembersChrome {
-    fn start(exe: &std::path::Path, port: u16) -> Self {
-        let profile = std::env::temp_dir().join(format!("citrate-browser-test-members-{port}"));
-        let _ = std::fs::create_dir_all(&profile);
+    /// Start the stand-in Chrome and return it with the port its debugging endpoint listens on.
+    ///
+    /// Chrome picks the port itself (`--remote-debugging-port=0`) and writes it to
+    /// `DevToolsActivePort` in its own fresh profile, the same idiom as `ManagedChrome::launch`.
+    /// The port is never guessed beforehand: the earlier `free_port()` probe released its port
+    /// before Chrome bound it, so a parallel test could take it in between, and this Chrome then
+    /// ran with no endpoint (or the port answered for another process). Reading the file from
+    /// this child's own profile names exactly this child's endpoint. A slow start on a loaded
+    /// runner gets up to 60 s; a Chrome that exits while starting fails at once.
+    fn start_listening(exe: &std::path::Path) -> (Self, u16) {
+        let profile =
+            citrate_agent_browser::chromium::new_profile_dir(&std::env::temp_dir())
+                .expect("a fresh profile for the stand-in Chrome");
         let mut cmd = std::process::Command::new(exe);
         cmd.args([
             "--headless=new".to_string(),
-            format!("--remote-debugging-port={port}"),
+            "--remote-debugging-port=0".to_string(),
             format!("--user-data-dir={}", profile.display()),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
@@ -353,7 +358,27 @@ impl MembersChrome {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
         let child = cmd.spawn().expect("starts the stand-in Chrome");
-        MembersChrome { child, profile }
+        let mut me = MembersChrome { child, profile };
+        let port_file = me.profile.join("DevToolsActivePort");
+        let port = wait_for(
+            || {
+                let port = std::fs::read_to_string(&port_file)
+                    .ok()
+                    .and_then(|t| t.lines().next().and_then(|l| l.trim().parse::<u16>().ok()))
+                    .filter(|p| *p != 0);
+                match port {
+                    Some(p) if attach_ws_url(p, Duration::from_secs(1)).is_ok() => Some(Ok(p)),
+                    _ if !me.is_running() => Some(Err(())),
+                    _ => None,
+                }
+            },
+            60,
+        );
+        match port {
+            Some(Ok(p)) => (me, p),
+            Some(Err(())) => panic!("the stand-in Chrome exited while starting"),
+            None => panic!("the stand-in Chrome opened no debugging endpoint within 60 s"),
+        }
     }
 
     fn is_running(&mut self) -> bool {

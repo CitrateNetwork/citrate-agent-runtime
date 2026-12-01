@@ -585,6 +585,8 @@ impl Drop for StdioTransport {
 #[derive(Clone)]
 struct HttpCtx {
     url: String,
+    /// L1-WP07d: sent as `Authorization: Bearer` on every request (see `ServerConfig::bearer`).
+    bearer: Option<String>,
     loopback: bool,
     version: Option<String>,
     session: Option<String>,
@@ -650,6 +652,9 @@ impl HttpCtx {
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .body(body);
+        if let Some(b) = &self.bearer {
+            req = req.header("authorization", format!("Bearer {b}"));
+        }
         if let Some(v) = &self.version {
             req = req.header("mcp-protocol-version", v);
         }
@@ -857,6 +862,7 @@ const LISTEN_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 pub(crate) struct HttpTransport {
     url: String,
+    bearer: Option<String>,
     loopback: bool,
     version: Mutex<Option<String>>,
     session: Mutex<Option<String>>,
@@ -875,6 +881,7 @@ impl HttpTransport {
     fn new(url: &str, cfg: &ServerConfig) -> Self {
         HttpTransport {
             url: url.to_string(),
+            bearer: cfg.bearer.clone(),
             loopback: url.starts_with("http://"),
             version: Mutex::new(None),
             session: Mutex::new(None),
@@ -892,6 +899,7 @@ impl HttpTransport {
     fn ctx(&self) -> HttpCtx {
         HttpCtx {
             url: self.url.clone(),
+            bearer: self.bearer.clone(),
             loopback: self.loopback,
             version: self.version.lock().ok().and_then(|v| v.clone()),
             session: self.session.lock().ok().and_then(|v| v.clone()),

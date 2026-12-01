@@ -104,6 +104,10 @@ pub struct ServerConfig {
     pub allow_write_tools: bool,
     /// Longest a tool call that the server turned into a task is polled (Tasks extension).
     pub task_timeout: Duration,
+    /// L1-WP07d: an HTTP server's bearer, sent as `Authorization: Bearer <bearer>` on every
+    /// request to it (Core's MCP gateway mints one per ACP session). Never printed. `None`: no
+    /// Authorization header. Ignored for stdio servers.
+    pub bearer: Option<String>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -134,6 +138,7 @@ impl ServerConfig {
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             allow_write_tools: false,
             task_timeout: DEFAULT_TASK_TIMEOUT,
+            bearer: None,
         }
     }
 
