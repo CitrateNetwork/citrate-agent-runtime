@@ -13,9 +13,13 @@
 //! read from the file named by [`PROMPT_FILE_ENV`]. Every one of them is required: nothing has a
 //! default, so a missing variable stops the agent before it answers `initialize`.
 //!
-//! Honest scope (WP07b part 1): `mcpServers` in `session/new` are refused until the sidecar
-//! serves them (part 2, where Core's tools arrive through the one gateway entry); the HTTP
-//! session's MCP allowlist (`CITRATE_HERMES_MCP`) is not used over ACP; capsule skills are not
+//! `mcpServers` in `session/new` (L1-WP07d, [`mcp_config_from`]) become the session's own MCP
+//! host: http servers only, each reached before the session opens, Core's gateway bearer sent on
+//! every request. The HTTP session's MCP allowlist (`CITRATE_HERMES_MCP`) is not used over ACP.
+//!
+//! Honest scope: MCP tools are offered read-only (the host's default), and the sidecar declines
+//! tainted effectful calls itself (`hicAware` false) until Core's permission path serves ACP
+//! sessions; capsule skills are not
 //! offered (their chain effects are approved over HTTP); answers are sent once checked, not
 //! streamed, so a corrected answer is the only text the client sees.
 
@@ -23,9 +27,13 @@ use std::sync::Arc;
 
 use agent_acp::{BuiltSession, NewSession, SessionBuilder, TurnRunner};
 use citrate_agent_loop::{Event, EventSink, Message, RunOutcome, StopFlag};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::sessions::{self, SessionManager};
+use citrate_agent_mcp_host::config::{
+    validate_server_name, validate_url, McpConfig, ServerConfig, TransportConfig,
+};
+use citrate_agent_mcp_host::{McpHost, ServerState};
 
 /// The argument that selects ACP mode. It must be the first and only argument.
 pub const ACP_ARG: &str = "--acp";
@@ -115,6 +123,67 @@ pub fn prompt_from(get: impl Fn(&str) -> Option<String>) -> Result<String, Strin
     Ok(text)
 }
 
+/// The MCP servers of an ACP `session/new` (L1-WP07d), as the session's own MCP host config.
+/// Only `http` entries are taken: a URL that is https or http to a loopback host, a valid unique
+/// server name, and at most one header, `Authorization: Bearer <token>` (Core's gateway entry
+/// carries its per-session bearer that way). A stdio entry is refused: a command named by the
+/// client is never started from `session/new`. Refusals never carry a header value.
+pub fn mcp_config_from(servers: &Value) -> Result<McpConfig, String> {
+    let list = match servers {
+        Value::Null => return Ok(McpConfig { servers: vec![] }),
+        Value::Array(a) => a,
+        _ => return Err("mcpServers must be an array".into()),
+    };
+    let mut out: Vec<ServerConfig> = Vec::new();
+    for e in list {
+        let name = e["name"].as_str().unwrap_or_default();
+        if e["type"] != "http" {
+            return Err(format!(
+                "MCP server {name:?}: only http servers are taken from session/new"
+            ));
+        }
+        validate_server_name(name)?;
+        if out.iter().any(|c| c.name == name) {
+            return Err(format!("MCP server {name:?} is named twice"));
+        }
+        let url = e["url"].as_str().unwrap_or_default();
+        validate_url(url).map_err(|why| format!("MCP server {name:?}: {why}"))?;
+        let mut bearer = None;
+        for h in e["headers"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let key = h["name"].as_str().unwrap_or_default();
+            let token = h["value"].as_str().and_then(|v| v.strip_prefix("Bearer "));
+            match token {
+                Some(t)
+                    if key.eq_ignore_ascii_case("authorization")
+                        && bearer.is_none()
+                        && !t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_graphic()) =>
+                {
+                    bearer = Some(t.to_string())
+                }
+                _ => {
+                    return Err(format!(
+                        "MCP server {name:?}: the only header taken is one Authorization: Bearer"
+                    ))
+                }
+            }
+        }
+        let mut cfg = ServerConfig::new(
+            name,
+            TransportConfig::Http {
+                url: url.to_string(),
+            },
+        );
+        cfg.bearer = bearer;
+        out.push(cfg);
+    }
+    Ok(McpConfig { servers: out })
+}
+
 /// Makes each ACP session a sidecar session.
 pub struct SidecarSessions {
     manager: Arc<SessionManager>,
@@ -141,11 +210,7 @@ fn refusal(e: sessions::SessionError) -> String {
 
 impl SessionBuilder for SidecarSessions {
     fn build(&self, s: &NewSession) -> Result<BuiltSession, String> {
-        if s.mcp_servers.as_array().is_some_and(|a| !a.is_empty()) {
-            return Err(
-                "MCP servers from session/new are not served by this Hermes build yet".into(),
-            );
-        }
+        let mcp = mcp_config_from(&s.mcp_servers)?;
         // The sidecar table replaces its least recently used idle session when full; an ACP
         // session is refused instead, so a live one is never dropped.
         if self.manager.count() >= sessions::MAX_SESSIONS {
@@ -160,7 +225,25 @@ impl SessionBuilder for SidecarSessions {
             "llm": {"baseUrl": self.route.base_url, "bearer": self.route.token, "proxied": true},
         }))
         .map_err(|e| e.to_string())?;
-        let id = self.manager.create(req).map_err(refusal)?;
+        let own = if mcp.servers.is_empty() {
+            None
+        } else {
+            // Connecting is blocking HTTP: off the async worker (the runtime is multi-thread).
+            let host = tokio::task::block_in_place(|| McpHost::connect(&mcp));
+            if let Some(down) = host
+                .status()
+                .into_iter()
+                .find(|st| st.state != ServerState::Ready)
+            {
+                host.shutdown();
+                return Err(format!(
+                    "the MCP server {} could not be reached; no session was opened",
+                    down.name
+                ));
+            }
+            Some(Arc::new(host))
+        };
+        let id = self.manager.create_with_mcp(req, own).map_err(refusal)?;
         let (cfg, opts, llm, tools) = self
             .manager
             .loop_parts(&id)
@@ -214,7 +297,7 @@ pub async fn serve_stdio() -> Result<(), String> {
     let env = |k: &str| std::env::var(k).ok();
     let route = route_from(env)?;
     let prompt = prompt_from(env)?;
-    // No MCP allowlist over ACP: MCP servers come from session/new (part 2).
+    // No MCP allowlist over ACP: each session's MCP servers come from its session/new.
     let manager = crate::production_sessions_with(None);
     let builder = Arc::new(SidecarSessions::new(manager.clone(), route, prompt));
     let served = agent_acp::serve(
