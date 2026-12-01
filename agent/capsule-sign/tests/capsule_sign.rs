@@ -203,7 +203,7 @@ fn source_refuses_unreadable_or_unexpected_optional_entries() {
     std::fs::remove_file(alpha.join("specs")).unwrap();
 
     // A nested directory would otherwise be silently omitted from the signed body.
-    std::fs::create_dir(alpha.join("gherkin/nested")).unwrap();
+    std::fs::create_dir_all(alpha.join("gherkin/nested")).unwrap();
     assert!(CapsuleSource::from_dir(&alpha).is_err());
 }
 
