@@ -189,3 +189,32 @@ fn packing_refuses_a_pq_public_key_that_is_not_the_seeds() {
     let wrong_pk = create_pq_seed_file(&t.path().join("b.seed")).unwrap();
     assert!(pack_fleet_dual(&caps, &ED_SEED, &pq, &wrong_pk).is_err());
 }
+
+#[test]
+fn source_refuses_unreadable_or_unexpected_optional_entries() {
+    let t = tempfile::tempdir().unwrap();
+    let caps = t.path().join("capsules");
+    fleet(&caps, &["alpha"]);
+    let alpha = caps.join("alpha");
+
+    // An existing optional path that is not a directory must not look like an absent one.
+    std::fs::write(alpha.join("specs"), b"not a directory").unwrap();
+    assert!(CapsuleSource::from_dir(&alpha).is_err());
+    std::fs::remove_file(alpha.join("specs")).unwrap();
+
+    // A nested directory would otherwise be silently omitted from the signed body.
+    std::fs::create_dir(alpha.join("gherkin/nested")).unwrap();
+    assert!(CapsuleSource::from_dir(&alpha).is_err());
+}
+
+#[test]
+fn fleet_refuses_an_incomplete_capsule_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let caps = t.path().join("capsules");
+    fleet(&caps, &["alpha"]);
+    std::fs::create_dir(caps.join("unfinished")).unwrap();
+    let seed = t.path().join("pq.seed");
+    create_pq_seed_file(&seed).unwrap();
+    let (pq, pq_pk) = load_pq_seed_file(&seed).unwrap();
+    assert!(pack_fleet_dual(&caps, &ED_SEED, &pq, &pq_pk).is_err());
+}
