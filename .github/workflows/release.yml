@@ -122,36 +122,20 @@ jobs:
           set -e
           if [[ "${{ matrix.cross }}" == "true" ]]; then
             cross build --release --locked --target ${{ matrix.target }} \
-              -p citrate-agent-cli -p citrate-agent-cron
+              -p citrate-agent-cli -p citrate-agent-cron -p agent-sidecar
           else
             cargo build --release --locked --target ${{ matrix.target }} \
-              -p citrate-agent-cli -p citrate-agent-cron
+              -p citrate-agent-cli -p citrate-agent-cron -p agent-sidecar
           fi
           ls -la "target/${{ matrix.target }}/release" | head -20
 
       - name: Package release archive
         shell: bash
         run: |
-          set -e
-          STAGE="citrate-agent-runtime-${{ matrix.target }}"
-          mkdir -p "dist/$STAGE"
-          TARGET_DIR="target/${{ matrix.target }}/release"
-          for bin in citrate-agent-cli citrate-agent-cron tripwire_daemon; do
-            if [[ "${{ runner.os }}" == "Windows" ]]; then
-              cp "$TARGET_DIR/$bin.exe" "dist/$STAGE/" 2>/dev/null || true
-            else
-              cp "$TARGET_DIR/$bin" "dist/$STAGE/" 2>/dev/null || true
-            fi
-          done
-          cp LICENSE README.md "dist/$STAGE/" 2>/dev/null || true
-
-          cd dist
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            7z a -tzip "${STAGE}.zip" "$STAGE/"
-          else
-            tar -czf "${STAGE}.tar.gz" "$STAGE/"
-          fi
-          ls -la
+          bash scripts/ci/package-agent-runtime.sh \
+            "target/${{ matrix.target }}/release" \
+            "${{ matrix.target }}" "${{ matrix.archive }}"
+          ls -la dist
 
       - name: Generate SHA256SUM
         shell: bash
@@ -263,7 +247,6 @@ jobs:
 
             ### Artifacts
             - `citrate-agent-runtime-x86_64-unknown-linux-gnu.tar.gz` — Linux x86_64
-            - `citrate-agent-runtime-aarch64-unknown-linux-gnu.tar.gz` — Linux ARM64
             - `citrate-agent-runtime-x86_64-apple-darwin.tar.gz` — macOS Intel
             - `citrate-agent-runtime-aarch64-apple-darwin.tar.gz` — macOS Apple Silicon
             - `citrate-agent-runtime-x86_64-pc-windows-msvc.zip` — Windows x86_64
