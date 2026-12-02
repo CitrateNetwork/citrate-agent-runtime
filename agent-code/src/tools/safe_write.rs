@@ -63,6 +63,20 @@ pub(crate) struct WorkspacePath {
 /// No `..` survives and nothing outside the workspace is accepted. The
 /// filesystem is consulted only to canonicalize the workspace root itself.
 pub(crate) fn resolve(workspace: &str, path: &str) -> Result<WorkspacePath, AgentError> {
+    resolve_inner(workspace, path, false)
+}
+
+/// Search may target the workspace root itself, unlike the writing tools.
+#[cfg(unix)]
+pub(crate) fn resolve_for_search(workspace: &str, path: &str) -> Result<WorkspacePath, AgentError> {
+    resolve_inner(workspace, path, true)
+}
+
+fn resolve_inner(
+    workspace: &str,
+    path: &str,
+    allow_root: bool,
+) -> Result<WorkspacePath, AgentError> {
     let root = Path::new(workspace)
         .canonicalize()
         .map_err(|e| fail(format!("invalid workspace dir: {e}")))?;
@@ -76,7 +90,9 @@ pub(crate) fn resolve(workspace: &str, path: &str) -> Result<WorkspacePath, Agen
         .strip_prefix(&root)
         .map_err(|_| fail(OUTSIDE))?
         .to_path_buf();
-    if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+    if (!allow_root && rel.as_os_str().is_empty())
+        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+    {
         return Err(fail("invalid file path"));
     }
     Ok(WorkspacePath { root, rel })
