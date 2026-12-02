@@ -2186,6 +2186,19 @@ impl SessionManager {
         Some(s)
     }
 
+    /// Test-only policy tightening after offer-time specs were captured. This exercises the
+    /// independent execute-time host filter instead of merely checking tool-list filtering.
+    #[cfg(test)]
+    pub(crate) fn restrict_host_sets_for_test(&self, id: &str, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
+        let sets = HostSets::from_allowlist(Some(&names)).expect("known host sets");
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let session = sessions.get_mut(id).expect("open session");
+        Arc::get_mut(session)
+            .expect("session has no active users")
+            .host_sets = sets;
+    }
+
     /// Wind down a session removed from the table: stop it and, with trajectory recording on,
     /// export its verified turns.
     fn finish(s: &Arc<Session>) -> Option<ExportSummary> {

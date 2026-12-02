@@ -788,3 +788,66 @@ async fn every_known_key_is_accepted() {
     let (status, v) = open(&st, b).await;
     assert_eq!(status, StatusCode::CREATED, "{v}");
 }
+
+/// A real, empty capsule dispatcher: calls that reach it return "not loaded".
+/// The fixture is intentionally empty so no capsule effects can execute.
+fn empty_dispatch(fx: &Fx) -> Arc<CapsuleDispatch> {
+    let dir = fx.p("empty-capsules");
+    std::fs::create_dir_all(&dir).expect("empty capsule directory");
+    Arc::new(
+        CapsuleDispatch::load_from_dir_with_allowlist(
+            &dir,
+            &FleetAllowlist::from_entries(vec![]),
+            None,
+            None,
+            None,
+        )
+        .expect("empty capsule dispatch"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tightened_session_never_dispatches_a_capsule_from_retained_specs() {
+    let fx = Fx::new();
+    let (mut st, _rec) = state(&fx, vec![AssistantTurn::tools(vec![call("hello_capsule")])]);
+    Arc::get_mut(&mut st).expect("unshared app state").dispatch = Some(empty_dispatch(&fx));
+    let (status, v) = open(
+        &st,
+        body(&fx, serde_json::json!({ "toolSets": ["capsules_run"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().expect("session id").to_string();
+    // Keep the previously offered spec, then tighten the session before its first turn.
+    st.sessions.restrict_host_sets_for_test(&id, &[]);
+    let res = results(&run(&st, &id, "try the earlier capsule tool").await);
+    assert_eq!(res.len(), 1, "{res:?}");
+    assert_ne!(res[0].1, "ok", "capsule ran: {}", res[0].2);
+    assert!(
+        !res[0].2.contains("not loaded"),
+        "capsule dispatch was reached: {}",
+        res[0].2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capsule_allowed_but_files_denied_never_reaches_sheet_host() {
+    let fx = Fx::new();
+    let (mut st, _rec) = state(&fx, vec![AssistantTurn::tools(vec![call("sheet_read")])]);
+    Arc::get_mut(&mut st).expect("unshared app state").dispatch = Some(empty_dispatch(&fx));
+    let mut b = body(&fx, serde_json::json!({ "toolSets": ["capsules_run"] }));
+    b["tools"].as_array_mut().expect("tools").push(serde_json::json!({
+        "name": "sheet_read", "description": "a capsule-shaped spec", "parameters": {"type": "object"}, "host": "sidecar"
+    }));
+    let (status, v) = open(&st, b).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().expect("session id").to_string();
+    let res = results(&run(&st, &id, "try the sheet-shaped capsule").await);
+    assert_eq!(res.len(), 1, "{res:?}");
+    assert_ne!(res[0].1, "ok", "sheet call ran: {}", res[0].2);
+    assert!(
+        res[0].2.contains("not loaded"),
+        "sheet host intercepted call: {}",
+        res[0].2
+    );
+}
