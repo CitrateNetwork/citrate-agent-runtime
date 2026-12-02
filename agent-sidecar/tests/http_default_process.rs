@@ -38,37 +38,73 @@ fn request(port: u16, route: &str, bearer: Option<&str>) -> std::io::Result<Stri
 }
 
 fn http_process(args: &[&str]) {
+    http_process_with_port_hook(args, |_| None);
+}
+
+#[test]
+fn an_occupied_reserved_port_does_not_fail_the_http_contract() {
+    let mut first = true;
+    http_process_with_port_hook(&[], |listener| {
+        if first {
+            first = false;
+            Some(listener)
+        } else {
+            None
+        }
+    });
+    assert!(!first, "the collision was exercised");
+}
+
+fn http_process_with_port_hook(
+    args: &[&str],
+    mut on_reserved_port: impl FnMut(TcpListener) -> Option<TcpListener>,
+) {
     let dir = tempfile::tempdir().expect("scratch");
     let bearer_file = dir.path().join("bearer");
     std::fs::write(&bearer_file, "test-only-http-bearer\n").expect("bearer");
     let capsules = dir.path().join("capsules");
     std::fs::create_dir(&capsules).expect("capsules");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("test port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
+    // The sidecar binds its own socket, so reserving an ephemeral port here and then dropping
+    // it cannot be atomic. If another listener wins that handoff, retry with a fresh port. A
+    // sidecar failure while the port is free is still a hard test failure.
+    let mut attempts = 0;
+    let (_child, port, health) = loop {
+        attempts += 1;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test port");
+        let port = listener.local_addr().expect("local addr").port();
+        let held_port = on_reserved_port(listener);
 
-    let child = Command::new(binary())
-        .args(args)
-        .env_clear()
-        .env("CITRATE_HERMES_ADDR", format!("127.0.0.1:{port}"))
-        .env("CITRATE_HERMES_TOKEN_FILE", &bearer_file)
-        .env("CITRATE_HERMES_CAPSULES", &capsules)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("launch sidecar");
-    let mut child = Running(child);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let health = loop {
-        if let Ok(response) = request(port, "/health", None) {
-            break response;
+        let child = Command::new(binary())
+            .args(args)
+            .env_clear()
+            .env("CITRATE_HERMES_ADDR", format!("127.0.0.1:{port}"))
+            .env("CITRATE_HERMES_TOKEN_FILE", &bearer_file)
+            .env("CITRATE_HERMES_CAPSULES", &capsules)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("launch sidecar");
+        let mut child = Running(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let health = loop {
+            if let Some(status) = child.0.try_wait().expect("child state") {
+                let port_taken =
+                    held_port.is_some() || TcpListener::bind(("127.0.0.1", port)).is_err();
+                if port_taken && attempts < 3 {
+                    break None;
+                }
+                panic!("HTTP sidecar exited before bind: {status}");
+            }
+            if let Ok(response) = request(port, "/health", None) {
+                break Some(response);
+            }
+            assert!(Instant::now() < deadline, "HTTP sidecar did not bind");
+            thread::sleep(Duration::from_millis(50));
+        };
+        drop(held_port);
+        if let Some(health) = health {
+            break (child, port, health);
         }
-        assert!(
-            child.0.try_wait().expect("child state").is_none(),
-            "HTTP sidecar exited"
-        );
-        assert!(Instant::now() < deadline, "HTTP sidecar did not bind");
-        thread::sleep(Duration::from_millis(50));
     };
     assert!(health.starts_with("HTTP/1.1 200 "), "health status");
     assert!(
