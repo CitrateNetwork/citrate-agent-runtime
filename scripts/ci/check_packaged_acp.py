@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Check the exact Linux x86_64 archive and packaged ACP fail-closed launch."""
+"""Check Linux x86_64 archive structure and adjacent checksum, without executing it.
+
+The checksum file is not an authenticated trust anchor. The release owner must
+verify source/run provenance and an independently trusted digest before use.
+"""
 
 import hashlib
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tarfile
-import tempfile
 
 TARGET = "x86_64-unknown-linux-gnu"
 ROOT = f"citrate-agent-runtime-{TARGET}"
@@ -49,32 +50,6 @@ def check(archive: Path, checksum: Path) -> None:
             members[name] = item
         if set(members) != EXPECTED:
             raise ValueError("required archive member is missing")
-        source = package.extractfile(members["citrate-agent-sidecar"])
-        if source is None:
-            raise ValueError("sidecar cannot be read from archive")
-        with tempfile.TemporaryDirectory(prefix="citrate-acp-archive-") as temp:
-            executable = Path(temp) / "citrate-agent-sidecar"
-            with source, executable.open("wb") as output:
-                while chunk := source.read(1024 * 1024):
-                    output.write(chunk)
-            executable.chmod(0o700)
-            env = os.environ.copy()
-            for name in (
-                "CITRATE_ROUTE_BASE_URL", "CITRATE_ROUTE_TOKEN", "CITRATE_ROUTE_MODEL",
-                "CITRATE_HERMES_ACP_PROMPT_FILE",
-            ):
-                env.pop(name, None)
-            try:
-                result = subprocess.run(
-                    [str(executable), "--acp"], stdin=subprocess.DEVNULL,
-                    capture_output=True, env=env, timeout=10, check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise ValueError("packaged sidecar could not fail closed promptly") from error
-            if result.returncode == 0 or result.stdout:
-                raise ValueError("packaged sidecar answered without route inputs")
-            if b"CITRATE_ROUTE_BASE_URL is required for --acp" not in result.stderr:
-                raise ValueError("packaged sidecar did not refuse the missing route input")
 
 
 def main() -> int:
@@ -86,7 +61,7 @@ def main() -> int:
     except (OSError, ValueError, tarfile.TarError, UnicodeError) as error:
         print(f"packaged ACP check refused: {error}", file=sys.stderr)
         return 1
-    print("Linux x86_64 ACP archive integrity and missing-route refusal passed")
+    print("Linux x86_64 archive structure and adjacent checksum match; provenance and runtime behavior unverified")
     return 0
 
 

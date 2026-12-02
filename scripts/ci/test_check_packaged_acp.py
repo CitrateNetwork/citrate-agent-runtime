@@ -49,7 +49,7 @@ def check(archive: Path, sha: Path):
 
 
 class PackagedAcpTests(unittest.TestCase):
-    def test_valid_archive_has_fail_closed_bootstrap(self):
+    def test_valid_archive_has_expected_static_members(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertEqual(check(*archive_fixture(Path(temp))).returncode, 0)
 
@@ -72,10 +72,13 @@ class PackagedAcpTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             self.assertNotEqual(check(*archive_fixture(Path(temp), extra=True)).returncode, 0)
 
-    def test_sidecar_that_answers_without_route_is_refused(self):
+    def test_archive_payload_is_never_executed(self):
         with tempfile.TemporaryDirectory() as temp:
-            archive, sha = archive_fixture(Path(temp), sidecar=b"#!/bin/sh\nexit 0\n")
-            self.assertNotEqual(check(archive, sha).returncode, 0)
+            marker = Path(temp) / "executed"
+            payload = f"#!/bin/sh\ntouch '{marker}'\nexit 0\n".encode()
+            archive, sha = archive_fixture(Path(temp), sidecar=payload)
+            self.assertEqual(check(archive, sha).returncode, 0)
+            self.assertFalse(marker.exists(), "archive payload must never execute")
 
 
 if __name__ == "__main__":
