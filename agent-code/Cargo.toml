@@ -17,7 +17,8 @@ tempfile = "3"
 
 # openat + O_NOFOLLOW for workspace-confined writes (tools/safe_write.rs).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
+# process: kill a timed-out tool's whole process group (tools/process_group.rs).
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

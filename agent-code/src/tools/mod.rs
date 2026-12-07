@@ -1,5 +1,6 @@
 mod file_read;
 mod file_write;
+pub(crate) mod process_group;
 mod safe_write;
 mod scratch_home;
 mod file_edit;
