@@ -6,6 +6,7 @@ edition = "2021"
 description = "Cron scheduling and Standard Operating Procedures (SOPs) for the Citrate agent system"
 
 [dependencies]
+citrate-agent-pq-tls = { path = "../agent-pq-tls" }
 # Legacy agent core (aliased) — needed by the existing
 # SOPDefinition / ApprovalFlow infrastructure in sop.rs.
 citrate-agent-core = { path = "../agent-legacy", package = "citrate-agent-legacy", features = ["reqwest-transport"] }

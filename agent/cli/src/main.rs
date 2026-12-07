@@ -31,6 +31,8 @@ enum Command {
 }
 
 fn main() {
+    // P-TLS: the post-quantum TLS provider, before any client exists (citrate-agent-pq-tls).
+    citrate_agent_pq_tls::install_or_exit("citrate-agent");
     let cli = Cli::parse();
     let exit = match cli.command {
         Command::Doctor(args) => {
