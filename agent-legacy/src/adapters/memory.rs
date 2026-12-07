@@ -292,6 +292,7 @@ impl ReqwestMemoryTransport {
     /// Build with a default client.
     pub fn new() -> Result<Self, MemoryError> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .build()
             .map_err(|e| MemoryError::Transport(format!("build reqwest client: {e}")))?;
         Ok(Self { client })

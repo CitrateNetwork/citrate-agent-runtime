@@ -105,6 +105,7 @@ pub fn serve_once(
 /// trusting only `cert`.
 pub fn reqwest_get(port: u16, cert: &CertificateDer<'static>) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
         .tls_built_in_root_certs(false)
         .add_root_certificate(
             reqwest::Certificate::from_der(cert.as_ref()).map_err(|e| e.to_string())?,

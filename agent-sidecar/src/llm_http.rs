@@ -364,6 +364,7 @@ impl OpenAiCompatClient {
 
     fn http(&self) -> Result<reqwest::blocking::Client, LlmError> {
         reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .connect_timeout(Duration::from_secs(10))
             .timeout(self.timeout)
             .build()

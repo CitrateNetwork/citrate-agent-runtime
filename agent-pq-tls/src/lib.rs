@@ -16,6 +16,10 @@
 //! - TLS 1.3 only, with the AES-GCM suites of SP 800-52 Rev. 2. No TLS 1.2 suite is in the
 //!   provider, so TLS 1.2 is never offered (P-TLS: "TLS 1.2 and below are refused").
 //!
+//! Every client also calls `.use_rustls_tls()` on its builder (`tests/clients_use_rustls.rs`):
+//! citrate-wallet-core turns on reqwest's default features, so without it a client in the sidecar,
+//! CLI or cron build would pick native-tls (the host OpenSSL or Security framework, classical).
+//!
 //! Certificate verification is not touched: each client keeps its webpki roots.
 //!
 //! `CITRATE_TLS_CLASSICAL_ONLY=1` drops the post-quantum groups. It exists only to diagnose a
