@@ -47,9 +47,13 @@ async fn shell_exec_timeout_stops_the_child_before_returning() {
         .expect("child reached fixture")
         .parse()
         .expect("PID");
+    // Give the runtime up to 2 s to reap. Record survival BEFORE the cleanup kill: killing first
+    // and then asserting made the test pass on code that leaves the process running.
+    let mut survived = true;
     for _ in 0..40 {
         if !running(pid) {
-            return;
+            survived = false;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -57,7 +61,7 @@ async fn shell_exec_timeout_stops_the_child_before_returning() {
     let _ = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status();
-    assert!(!running(pid), "timed-out child {pid} survived tool return");
+    assert!(!survived, "timed-out child {pid} survived tool return");
 }
 
 #[tokio::test]
@@ -93,14 +97,18 @@ async fn shell_exec_timeout_stops_the_grandchildren_too() {
         .expect("grandchild started")
         .parse()
         .expect("PID");
+    // Give the runtime up to 2 s to reap. Record survival BEFORE the cleanup kill: killing first
+    // and then asserting made the test pass on code that leaves the process running.
+    let mut survived = true;
     for _ in 0..40 {
         if !running(pid) {
-            return;
+            survived = false;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status();
-    assert!(!running(pid), "the timed-out tool's grandchild {pid} survived");
+    assert!(!survived, "the timed-out tool's grandchild {pid} survived");
 }
