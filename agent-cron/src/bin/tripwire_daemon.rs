@@ -86,6 +86,8 @@ fn log_outcome(name: &str, outcome: JobOutcome) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // P-TLS: the post-quantum TLS provider, before any client exists (citrate-agent-pq-tls).
+    citrate_agent_pq_tls::install_or_exit("citrate-tripwire-daemon");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

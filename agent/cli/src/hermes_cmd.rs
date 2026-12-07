@@ -514,6 +514,7 @@ impl Client {
             .trim()
             .to_string();
         let http = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(40))
             .build()
             .map_err(|e| e.to_string())?;

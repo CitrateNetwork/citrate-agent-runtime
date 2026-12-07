@@ -255,6 +255,7 @@ fn free_loopback_port() -> std::io::Result<u16> {
 
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, SearchError> {
     reqwest::blocking::Client::builder()
+        .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2).min(timeout))

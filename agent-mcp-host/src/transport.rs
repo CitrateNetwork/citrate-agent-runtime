@@ -630,6 +630,7 @@ fn error_from_body(body: &[u8]) -> Option<McpError> {
 impl HttpCtx {
     fn client(&self, timeout: Duration) -> Result<reqwest::blocking::Client, McpError> {
         let mut b = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         if self.loopback {

@@ -8,6 +8,8 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // P-TLS: the post-quantum TLS provider, before any client exists (citrate-agent-pq-tls).
+    citrate_agent_pq_tls::install_or_exit("hermesd");
     tracing_subscriber::fmt()
         .with_target(false)
         .init();

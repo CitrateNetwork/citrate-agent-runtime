@@ -12,6 +12,7 @@ name = "citrate-agent-sidecar"
 path = "src/main.rs"
 
 [dependencies]
+citrate-agent-pq-tls = { path = "../agent-pq-tls" }
 citrate-agent-core = { path = "../agent/core" }
 citrate-agent-legacy = { path = "../agent-legacy" }
 citrate-agent-loop = { path = "../agent-loop" }

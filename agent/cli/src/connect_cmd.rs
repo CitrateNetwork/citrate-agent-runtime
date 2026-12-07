@@ -239,7 +239,10 @@ fn exchange_code(
         ("client_id", client_id),
         ("code_verifier", verifier),
     ];
-    let resp = reqwest::blocking::Client::new()
+    let resp = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
         .post(token_endpoint)
         .form(&form)
         .send()
@@ -256,7 +259,10 @@ fn exchange_code(
 
 fn mint_connect(gateway: &str, id_token: &str) -> Result<(String, String), String> {
     let url = format!("{}/connect/token", gateway.trim_end_matches('/'));
-    let resp = reqwest::blocking::Client::new()
+    let resp = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
         .post(&url)
         .bearer_auth(id_token)
         .send()
@@ -323,7 +329,13 @@ fn write_config(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn http_get_json(url: &str) -> Result<serde_json::Value, String> {
-    let resp = reqwest::blocking::get(url).map_err(|e| format!("GET {url}: {e}"))?;
+    let resp = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
+        .get(url)
+        .send()
+        .map_err(|e| format!("GET {url}: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("GET {url} -> {}", resp.status()));
     }

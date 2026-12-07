@@ -299,6 +299,7 @@ impl Transport for HttpTransport {
         timeout: Duration,
     ) -> Result<(u16, String), EscalationError> {
         let http = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .connect_timeout(Duration::from_secs(10))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())

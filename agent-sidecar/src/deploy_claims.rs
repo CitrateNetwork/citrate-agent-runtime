@@ -1289,6 +1289,7 @@ pub fn code_read_of(result: &Value) -> Result<CodeRead, String> {
 impl CodeReader for RpcCodeReader {
     fn read_code(&self, address: &str) -> Result<CodeRead, String> {
         let client = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .timeout(self.timeout)
             .build()
             .map_err(|e| e.to_string())?;
