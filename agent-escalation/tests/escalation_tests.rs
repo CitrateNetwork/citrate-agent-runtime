@@ -427,13 +427,11 @@ fn http_transport_reports_a_provider_status() {
 
 #[test]
 fn http_transport_connect_failure_is_coarse() {
-    // Bind then drop: nothing listens on this port.
-    let port = {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    // Port zero is never a listening service. Binding and dropping an ephemeral
+    // port races the one-shot servers in other tests running in parallel: they
+    // can reuse that port and consume one another's requests.
     let e = run(
-        &request(&format!("http://127.0.0.1:{port}/v1")),
+        &request("http://127.0.0.1:0/v1"),
         &HttpTransport,
         Duration::from_secs(5),
     )
