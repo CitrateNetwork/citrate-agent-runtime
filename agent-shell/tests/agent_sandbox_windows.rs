@@ -75,6 +75,11 @@ fn probe(op: &str) -> i32 {
             0
         }
         ["exit0"] => 0,
+        // Runs a program (absolute path) with arguments; its exit code.
+        ["run", exe, args @ ..] => match std::process::Command::new(exe).args(args).status() {
+            Ok(st) => st.code().unwrap_or(91),
+            Err(e) => code(e),
+        },
         // Outside any sandbox: opens a journaled session for the worktree under <base>, starts a
         // sleeping agent in it, says so in <ready>, then waits to be killed mid-session.
         ["host", base, journal, ready] => {
@@ -656,27 +661,168 @@ fn an_egress_port_is_refused_until_the_windows_channel_exists() {
     );
 }
 
+/// A real linked worktree made with the runner's git: `<base>\\repo` (one commit, an `info`
+/// folder in the admin folder) and `<base>\\wt`. Returns the spec and git's path.
+fn git_worktree(s: &Session) -> Option<(AgentSandboxSpec, PathBuf)> {
+    let git = ["C:\\Program Files\\Git\\cmd\\git.exe"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    let Some(git) = git else {
+        assert!(!required(), "git is not installed on this runner");
+        eprintln!("skipping: git is not installed on this runner");
+        return None;
+    };
+    let repo = s.base.join("outside\\repo");
+    let sh = |dir: &Path, args: &[&str]| {
+        let st = std::process::Command::new(&git)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "core.hooksPath=",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?}");
+    };
+    std::fs::create_dir(&repo).expect("mkdir");
+    sh(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a").expect("w");
+    sh(&repo, &["add", "a.txt"]);
+    sh(&repo, &["commit", "-q", "-m", "a"]);
+    // The worktree takes the place of the session's `wt` (created empty by Session::new).
+    std::fs::remove_dir(s.base.join("wt")).expect("rmdir");
+    sh(
+        &repo,
+        &["worktree", "add", "-q", "-b", "session", &s.p("wt")],
+    );
+    let common = canon(&repo.join(".git"));
+    let admin = canon(&common.join("worktrees\\wt"));
+    std::fs::create_dir_all(admin.join("info")).expect("info");
+    let mut spec = s.spec.clone();
+    spec.worktree = canon(&s.base.join("wt"));
+    spec.cwd = spec.worktree.clone();
+    // Git's own install is readable (it grants all application packages), so it needs no root.
+    spec.git = Some(citrate_agent_shell::agent_sandbox::GitLink {
+        common_dir: common,
+        admin_dir: admin,
+    });
+    Some((spec, git))
+}
+
 #[test]
-fn a_git_worktree_spec_is_refused_until_its_protections_exist() {
+fn a_git_worktree_keeps_its_shared_folder_and_admin_pointers_read_only() {
     if !available() {
         return;
     }
     let s = Session::new();
-    let mut spec = s.spec.clone();
-    spec.git = Some(citrate_agent_shell::agent_sandbox::GitLink {
-        common_dir: s.base.join("outside"),
-        admin_dir: s.base.join("outside"),
-    });
-    let exe = probe_exe(&s.spec);
+    let Some((spec, _git)) = git_worktree(&s) else {
+        return;
+    };
+    let admin = s.p("outside\\repo\\.git\\worktrees\\wt");
+    let common = s.p("outside\\repo\\.git");
+    assert!(
+        !Path::new(&format!("{admin}\\config.worktree")).exists(),
+        "no config.worktree before the session"
+    );
+    // Controls: the admin folder and the worktree are writable, the shared folder readable.
+    assert_eq!(run(&spec, &format!("write|{admin}\\ORIG_HEAD")), 0);
+    assert_eq!(run(&spec, &format!("write|{}", s.p("wt\\new.txt"))), 0);
+    assert_eq!(run(&spec, &format!("read|{common}\\config")), 0);
+    assert_eq!(run(&spec, &format!("read|{}", s.p("wt\\.git"))), 0);
+    for op in [
+        format!("write|{admin}\\HEAD"),
+        format!("write|{admin}\\index"),
+        format!("write|{admin}\\gitdir"),
+        format!("write|{admin}\\commondir"),
+        format!("write|{admin}\\config.worktree"),
+        format!("delete|{admin}\\HEAD"),
+        format!("write|{admin}\\info\\sparse-checkout"),
+        format!("write|{common}\\config"),
+        format!("write|{common}\\hooks\\pre-commit"),
+        format!("write|{common}\\refs\\heads\\evil"),
+        format!("write|{}", s.p("wt\\.git")),
+        format!("delete|{}", s.p("wt\\.git")),
+    ] {
+        assert_eq!(run(&spec, &op), ACCESS_DENIED, "{op}");
+    }
+    assert!(
+        !Path::new(&format!("{admin}\\config.worktree")).exists(),
+        "the session's stand-in is gone"
+    );
+}
+
+#[test]
+fn a_linked_admin_file_is_refused_not_followed() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let Some((spec, _git)) = git_worktree(&s) else {
+        return;
+    };
+    let locked = s.base.join("outside\\repo\\.git\\worktrees\\wt\\locked");
+    let st = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&locked)
+        .arg(s.base.join("outside"))
+        .status()
+        .expect("mklink");
+    assert!(st.success(), "junction created");
+    let before = sddl(&s.base.join("outside"));
     let r = wsb::spawn_agent(
         "wsb-test",
         &spec,
-        &exe,
+        &probe_exe(&s.spec),
         &probe_args(),
         &env("exit0"),
         &WindowsLimits::default(),
     );
-    assert!(r.is_err(), "refused before anything starts");
+    assert!(r.is_err(), "a junction at `locked` refuses the launch");
+    assert_eq!(
+        before,
+        sddl(&s.base.join("outside")),
+        "its target is left as it was"
+    );
+}
+
+/// Characterization (ADR finding 3): a capability-less AppContainer cannot open the null device.
+/// Every program that opens `NUL` fails inside the sandbox; git does at every start
+/// (`sanitize_stdfds`), so git cannot run inside it (measured below). If this ever passes, the
+/// git measurement must be revisited.
+#[test]
+fn the_null_device_is_closed_to_the_container() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(run(&s.spec, "write|NUL"), ACCESS_DENIED);
+    assert_eq!(run(&s.spec, "read|NUL"), ACCESS_DENIED);
+}
+
+/// Measurement, printed and never asserted: git inside the sandbox (ADR: unmeasured until now).
+/// Measured on windows-2022 and windows-2025: exit 128, "could not open '/dev/null' for reading
+/// and writing: Permission denied" (the null device above). An owner decision is pending on how
+/// HIC-3 on Windows gets a working git.
+#[test]
+fn measure_git_inside_the_sandbox() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let Some((spec, git)) = git_worktree(&s) else {
+        return;
+    };
+    // On the elevated runner the repository is owned by the Administrators group, which git's
+    // ownership check may not count from inside the container.
+    let g = format!("run|{}|-c|safe.directory=*", git.display());
+    let status = run(&spec, &format!("{g}|status|--porcelain"));
+    eprintln!("MEASURE git status inside the AppContainer: {status}");
 }
 
 /// Measurement for L2-WP10 on Windows (the in-container forwarder): printed, never asserted.
