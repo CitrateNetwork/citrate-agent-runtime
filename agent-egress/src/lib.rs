@@ -26,6 +26,9 @@
 //! Data source (Rule 7): the compiled-in list below (public names only; owner sign-off Q-6), the
 //! system resolver, and the session id Core assigns.
 
+#[cfg(windows)]
+pub mod pipe_bridge;
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

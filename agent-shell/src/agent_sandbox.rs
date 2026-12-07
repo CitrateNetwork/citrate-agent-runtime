@@ -119,7 +119,7 @@ pub struct AgentSandboxSpec {
 /// Admin-folder files that point git somewhere else, name the session's branch (`HEAD`) or hold
 /// its index; never writable from the sandbox. (Core keeps the session's branch from its own record
 /// at close, never from `HEAD`.)
-const ADMIN_PROTECTED: &[&str] = &[
+pub(crate) const ADMIN_PROTECTED: &[&str] = &[
     "commondir",
     "gitdir",
     "config.worktree",
@@ -134,7 +134,7 @@ const ADMIN_REQUIRED: &[&str] = &["commondir", "gitdir", "HEAD", "index"];
 
 /// The admin folder's `info` folder (per-worktree settings such as `sparse-checkout`): read only,
 /// and never a link.
-const ADMIN_INFO: &str = "info";
+pub(crate) const ADMIN_INFO: &str = "info";
 
 /// The unprivileged user and group the agent is inside the Linux sandbox (`nobody`).
 pub const AGENT_ID: &str = "65534";

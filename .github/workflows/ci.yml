@@ -149,6 +149,11 @@ jobs:
           CARGO_INCREMENTAL: 0
           CITRATE_REQUIRE_APPCONTAINER: "1"
         run: cargo test -p citrate-agent-shell --test agent_sandbox_windows --locked -- --test-threads=1 --nocapture
+      - name: cargo test (egress pipe into the Windows agent sandbox, AppContainer required)
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_APPCONTAINER: "1"
+        run: cargo test -p citrate-agent-egress --test pipe_windows --locked -- --test-threads=1 --nocapture
       # The member is a standard user, not the runner's elevated administrator: run the same suite
       # as a fresh local account in the Users group only, with its own profile (the files the
       # suite plants in USERPROFILE, LOCALAPPDATA and APPDATA are that account's).
