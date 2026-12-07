@@ -379,8 +379,29 @@ fn required_sandbox_is_refused_on_windows() {
     );
     match r.run(&req("hostname", &[], d.path())) {
         Err(ShellError::SandboxUnavailable { reason }) => {
-            assert!(reason.contains("Windows"), "{reason}")
+            assert!(reason.contains("Windows"), "{reason}");
+            assert!(reason.contains("not sandboxed"), "{reason}");
         }
         other => panic!("expected SandboxUnavailable, got {other:?}"),
     }
+}
+
+#[test]
+fn preferred_sandbox_on_windows_runs_and_says_it_was_not_sandboxed() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let allow = Allowlist::empty().allow("hostname", ArgPolicy::Any);
+    let r = ShellRunner::new(
+        ShellPolicy::new(allow, ShellPolicy::default_search_path())
+            .expect("policy")
+            .with_sandbox(SandboxPolicy::new(SandboxMode::Preferred)),
+        |_p: &Path| Ok(()),
+    );
+    let report = r.run(&req("hostname", &[], d.path())).expect("runs");
+    assert!(!report.sandbox.enforced);
+    assert_eq!(report.sandbox.backend, "none");
+    assert!(
+        report.sandbox.summary.contains("not sandboxed"),
+        "{}",
+        report.sandbox.summary
+    );
 }

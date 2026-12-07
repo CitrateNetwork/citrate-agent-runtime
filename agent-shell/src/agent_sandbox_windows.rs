@@ -38,6 +38,13 @@
 //!   no other handle), since a capability-less container cannot open `NUL` (ADR finding 3).
 //! - **An allowlisted environment** ([`CONTAINER_ENV`] plus the scratch folders plus the caller's
 //!   variables): nothing else of the parent's environment crosses.
+//! - **No git and no null device inside, refused visibly** (lead decision (c) for 0.6.0, see
+//!   [`crate::windows_refusal`]): a capability-less container cannot open `NUL`, so git (which
+//!   opens it at every start) and tools that discard output through it cannot run inside. On
+//!   Windows git runs in Core only. An agent program that is git is refused before launch with
+//!   [`NEEDS_GIT_OR_NULL_DEVICE`]; with [`WindowsLimits::refusal_shim`] a tool inside that starts
+//!   git by name gets the same message from a stand-in first on its `PATH`; and
+//!   [`AgentOutput::refusal`] recognises a null-device failure in a finished agent's output.
 //!
 //! When the agent ends, its grants are removed, every isolated object's DACL is put back and the
 //! profile is deleted. Windows also gives the container a private profile folder of its own
@@ -54,6 +61,9 @@
 
 use crate::agent_sandbox::{AgentSandboxSpec, ADMIN_INFO, ADMIN_PROTECTED};
 use crate::sandbox::{SandboxSummary, SCRATCH_LABEL};
+use crate::windows_refusal::{
+    is_git_program, refusal_for, GIT_STAND_IN_NAME, NEEDS_GIT_OR_NULL_DEVICE,
+};
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -80,9 +90,10 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     AclSizeInformation, AddAce, EqualSid, FreeSid, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl, TokenAppContainerSid,
-    TokenIsAppContainer, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SE_DACL_PROTECTED,
+    TokenIsAppContainer, TokenOwner, TokenUser, ACE_HEADER, ACL, ACL_REVISION,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERITED_ACE, NO_INHERITANCE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SE_DACL_PROTECTED,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
@@ -103,7 +114,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
@@ -163,6 +174,10 @@ pub struct WindowsLimits {
     /// down, durably, before it is made; [`recover_journals`] undoes what a crash left behind.
     /// `None`: no journal, so a crash mid-session leaves the changes in place.
     pub journal: Option<PathBuf>,
+    /// The `citrate-sandbox-refuse` program (absolute). When set, each session gets a copy named
+    /// `git.exe` in its scratch HOME, first on the agent's `PATH`, so a tool that starts git by
+    /// name gets [`NEEDS_GIT_OR_NULL_DEVICE`] instead of git's own failure. Core passes it.
+    pub refusal_shim: Option<PathBuf>,
 }
 
 impl Default for WindowsLimits {
@@ -171,6 +186,7 @@ impl Default for WindowsLimits {
             max_processes: 512,
             job_memory_bytes: None,
             journal: None,
+            refusal_shim: None,
         }
     }
 }
@@ -182,6 +198,18 @@ pub struct AgentOutput {
     pub code: Option<u32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+impl AgentOutput {
+    /// [`NEEDS_GIT_OR_NULL_DEVICE`] when the agent failed because it could not open the null
+    /// device (git's own message, or a message naming `NUL` with an access-denied error), so the
+    /// caller shows the refusal instead of that output.
+    pub fn refusal(&self) -> Option<&'static str> {
+        if self.code == Some(0) {
+            return None;
+        }
+        refusal_for(&self.stderr)
+    }
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -711,32 +739,52 @@ struct Journal {
     isolated: Vec<Isolated>,
 }
 
-fn parse_journal(text: &str) -> Option<Journal> {
+/// Reads a journal back. Only the last line can be torn (each line is written and synced before
+/// its change is made), so an unreadable last line is skipped: that change was never made. Any
+/// other unreadable line, or a missing header, means the journal is damaged: it is not replayed.
+fn parse_journal(text: &str) -> Result<Journal, String> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut j = Journal::default();
-    for (n, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+    for (n, line) in lines.iter().enumerate() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            // A torn last line (the crash hit mid-write): that change was never made.
-            continue;
+            if n + 1 == lines.len() && n > 0 {
+                continue;
+            }
+            return Err(format!("line {} is damaged", n + 1));
         };
-        if n == 0 {
-            j.profile = v.get("profile")?.as_str()?.to_string();
-            j.sid = sid_bytes_of(v.get("sid")?.as_str()?)?;
-        } else if let Some(g) = v.get("grant").and_then(|g| g.as_str()) {
-            j.grants.push(unhex16(g)?);
-        } else if let Some(p) = v.get("isolate").and_then(|p| p.as_str()) {
-            j.isolated.push(Isolated {
-                path: unhex16(p)?,
-                was_protected: v.get("was_protected")?.as_bool()?,
-                explicit: v
-                    .get("explicit")?
-                    .as_array()?
-                    .iter()
-                    .map(|a| unhex(a.as_str()?))
-                    .collect::<Option<Vec<_>>>()?,
+        let mut entry = || -> Option<()> {
+            if n == 0 {
+                j.profile = v.get("profile")?.as_str()?.to_string();
+                j.sid = sid_bytes_of(v.get("sid")?.as_str()?)?;
+            } else if let Some(g) = v.get("grant").and_then(|g| g.as_str()) {
+                j.grants.push(unhex16(g)?);
+            } else {
+                let p = v.get("isolate").and_then(|p| p.as_str())?;
+                j.isolated.push(Isolated {
+                    path: unhex16(p)?,
+                    was_protected: v.get("was_protected")?.as_bool()?,
+                    explicit: v
+                        .get("explicit")?
+                        .as_array()?
+                        .iter()
+                        .map(|a| unhex(a.as_str()?))
+                        .collect::<Option<Vec<_>>>()?,
+                });
+            }
+            Some(())
+        };
+        if entry().is_none() {
+            return Err(if n == 0 {
+                "it has no header".to_string()
+            } else {
+                format!("line {} is damaged", n + 1)
             });
         }
     }
-    (!j.profile.is_empty()).then_some(j)
+    if j.profile.is_empty() {
+        return Err("it has no header".to_string());
+    }
+    Ok(j)
 }
 
 /// The bytes of an `S-1-15-2-...` SID string.
@@ -763,25 +811,61 @@ fn sid_bytes_of(s: &str) -> Option<Vec<u8>> {
 /// behind, from their journals in `dir`: each grant is revoked, each protected object gets its
 /// own ACEs and inheritance back (last change first), the profile is deleted, and the journal is
 /// removed once all of that worked. Run it when Core starts, before any session. Returns how many
-/// journals were fully undone; one that could not be (or could not be read) stays for next time.
+/// journals were fully undone; one that could not be undone stays for next time.
+///
+/// Recovery rewrites permissions with the member's full rights, so its input is checked first:
+/// `dir` must be a real folder (not a link or other reparse point), and only plain files owned by
+/// this user (or by the default owner of what this process creates) are replayed. A journal that
+/// fails a check, or is damaged ([`parse_journal`]), is kept and named in the error, after every
+/// other journal was recovered.
 pub fn recover_journals(dir: &Path) -> Result<usize, String> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
+    match is_reparse_point(dir) {
+        Ok(true) => {
+            return Err(format!(
+                "refused: the sandbox journal folder {} is a link",
+                dir.display()
+            ))
+        }
+        Ok(false) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("cannot read the sandbox journal folder: {e}")),
-    };
+    }
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read the sandbox journal folder: {e}"))?;
     let mut done = 0;
+    let mut kept: Vec<String> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("journal") {
             continue;
         }
-        let Some(j) = std::fs::read_to_string(&path)
-            .ok()
-            .as_deref()
-            .and_then(parse_journal)
-        else {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let plain = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            && !is_reparse_point(&path).unwrap_or(true);
+        if !plain {
+            kept.push(format!("{name} (not a plain file)"));
             continue;
+        }
+        match owned_by_me(&path) {
+            Ok(true) => {}
+            Ok(false) => {
+                kept.push(format!("{name} (not owned by this user)"));
+                continue;
+            }
+            Err(e) => {
+                kept.push(format!("{name} (owner unreadable: {e})"));
+                continue;
+            }
+        }
+        let j = match std::fs::read_to_string(&path)
+            .map_err(|e| format!("unreadable: {e}"))
+            .and_then(|t| parse_journal(&t))
+        {
+            Ok(j) => j,
+            Err(why) => {
+                kept.push(format!("{name} ({why})"));
+                continue;
+            }
         };
         let mut undone = true;
         let mut seen: Vec<&Vec<u16>> = Vec::new();
@@ -801,7 +885,134 @@ pub fn recover_journals(dir: &Path) -> Result<usize, String> {
             done += 1;
         }
     }
-    Ok(done)
+    if kept.is_empty() {
+        Ok(done)
+    } else {
+        Err(format!(
+            "{done} interrupted session(s) undone; kept for review: {}",
+            kept.join(", ")
+        ))
+    }
+}
+
+/// Whether `path` is owned by this process's user, or by the default owner of the objects this
+/// process creates (an elevated administrator's new files are owned by the Administrators group).
+fn owned_by_me(path: &Path) -> io::Result<bool> {
+    let w = wide(path.as_os_str());
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `w` is NUL-terminated; on success `owner` points into `sd`, which is freed below.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let r = if owner.is_null() {
+        Ok(false)
+    } else {
+        my_sids_include(owner)
+    };
+    // SAFETY: allocated by GetNamedSecurityInfoW, freed once.
+    unsafe { LocalFree(sd) };
+    r
+}
+
+/// Whether `sid` is this process token's user or its default owner.
+fn my_sids_include(sid: PSID) -> io::Result<bool> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: the current-process pseudo handle; `token` is checked.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `token` is a fresh handle nothing else owns.
+    let token = unsafe { OwnedHandle::from_raw_handle(token as RawHandle) };
+    let t = token.as_raw_handle() as HANDLE;
+    for class in [TokenUser, TokenOwner] {
+        let mut len = 0u32;
+        // SAFETY: a size query (null buffer) fails with ERROR_INSUFFICIENT_BUFFER by design.
+        unsafe { GetTokenInformation(t, class, null_mut(), 0, &mut len) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: `buf` is pointer-aligned and at least `len` bytes.
+        if unsafe { GetTokenInformation(t, class, buf.as_mut_ptr().cast(), len, &mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: TOKEN_USER and TOKEN_OWNER both begin with the SID pointer, into `buf`.
+        let mine = unsafe { *(buf.as_ptr() as *const PSID) };
+        // SAFETY: both SIDs are valid.
+        if !mine.is_null() && unsafe { EqualSid(mine, sid) } != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `p` with its longest existing prefix resolved (links and case) and the rest appended.
+fn resolved_prefix(p: &Path) -> PathBuf {
+    let mut rest: Vec<&OsStr> = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return rest.iter().rev().fold(c, |acc, part| acc.join(part));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Refuses a journal folder a session could reach: relative, a link, or equal to, inside
+/// or holding any folder the session may write or read (its write roots, which include the scratch
+/// HOME and state folders, and its read roots). Recovery trusts what it finds there.
+fn check_journal_dir(spec: &AgentSandboxSpec, dir: &Path) -> Result<(), String> {
+    let refuse = |why: &str| {
+        Err(format!(
+            "refused: the sandbox journal folder {} {why}",
+            dir.display()
+        ))
+    };
+    if !dir.is_absolute() {
+        return refuse("is relative");
+    }
+    // It may not exist yet (the first session makes it): compare its longest existing prefix,
+    // resolved, plus the rest.
+    match is_reparse_point(dir) {
+        Ok(false) => {}
+        Ok(true) => return refuse("is a link"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return refuse(&format!("is unavailable: {e}")),
+    }
+    let d = resolved_prefix(dir);
+    let reach = spec
+        .write_roots()
+        .into_iter()
+        .chain(spec.read_roots.iter().cloned());
+    for r in reach {
+        let r = std::fs::canonicalize(&r).unwrap_or(r);
+        if d.starts_with(&r) || r.starts_with(&d) {
+            return refuse(&format!(
+                "overlaps the session folder {}",
+                plain_path(&r).display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read_dacl(p: &[u16]) -> io::Result<(*mut ACL, PSECURITY_DESCRIPTOR)> {
@@ -1371,10 +1582,44 @@ pub fn detect() -> Result<(), String> {
         .clone()
 }
 
+/// Copies the refusal program to `<home>\.citrate-sandbox\bin\git.exe` (inside the scratch HOME,
+/// so the session's grant covers it and nothing outside the session is changed) and returns that
+/// folder.
+fn git_stand_in(shim: &Path, home: &Path) -> io::Result<PathBuf> {
+    if !shim.is_absolute() || !shim.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not an existing absolute file",
+            shim.display()
+        )));
+    }
+    let dir = home.join(".citrate-sandbox").join("bin");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::copy(shim, dir.join(GIT_STAND_IN_NAME))?;
+    Ok(dir)
+}
+
+/// The agent's `PATH` with `first` in front: the caller's `PATH` (any case) when it passes one,
+/// otherwise this process's.
+fn path_with_first(first: &Path, env: &[(OsString, OsString)]) -> OsString {
+    let rest = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut p = first.as_os_str().to_os_string();
+    if !rest.is_empty() {
+        p.push(";");
+        p.push(rest);
+    }
+    p
+}
+
 /// Starts the agent `program args` inside the sandbox `spec` describes, with `env` added to the
 /// allowlisted environment. Refuses before anything starts if the spec fails
-/// [`AgentSandboxSpec::validate`], names a git worktree, `program` is not absolute, or any grant
-/// or protection cannot be applied.
+/// [`AgentSandboxSpec::validate`], names a git worktree, `program` is not absolute, `program` is
+/// git ([`NEEDS_GIT_OR_NULL_DEVICE`]), or any grant or protection cannot be applied.
 pub fn spawn_agent(
     session: &str,
     spec: &AgentSandboxSpec,
@@ -1420,6 +1665,9 @@ pub fn spawn_agent_in(
     if !program.is_absolute() {
         return Err("refused: the agent program must be an absolute path".to_string());
     }
+    if is_git_program(program) {
+        return Err(NEEDS_GIT_OR_NULL_DEVICE.to_string());
+    }
     detect().map_err(|e| format!("refused: {e}"))?;
     let home = plain_path(&spec.scratch_home);
     let roaming = home.join("AppData").join("Roaming");
@@ -1428,6 +1676,17 @@ pub fn spawn_agent_in(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("refused: cannot prepare the scratch HOME: {e}"))?;
     }
+    // The journal folder must be out of every session's reach (checked before any change).
+    if let Some(dir) = &limits.journal {
+        check_journal_dir(spec, dir)?;
+    }
+    let stand_in = match &limits.refusal_shim {
+        Some(shim) => Some(
+            git_stand_in(shim, &home)
+                .map_err(|e| format!("refused: cannot place the git stand-in: {e}"))?,
+        ),
+        None => None,
+    };
     // The container came from `session_container`; its journal starts before any change.
     if let Some(dir) = &limits.journal {
         c.open_journal(dir)
@@ -1508,6 +1767,9 @@ pub fn spawn_agent_in(
         ("LOCALAPPDATA".into(), local.into_os_string()),
     ];
     vars.extend(env.iter().cloned());
+    if let Some(dir) = stand_in {
+        vars.push(("PATH".into(), path_with_first(&dir, env)));
+    }
     launch(
         c,
         &plain_path(program),
@@ -1538,6 +1800,51 @@ mod tests {
         assert_eq!(line("p", &[""]), r#"p """#);
         assert_eq!(line("p", &[r#"a"b"#]), r#"p "a\"b""#);
         assert_eq!(line("p", &[r"a b\"]), r#"p "a b\\""#);
+    }
+
+    #[test]
+    fn the_git_stand_in_comes_first_on_the_agents_path() {
+        let first = Path::new(r"C:\s\.citrate-sandbox\bin");
+        let given = path_with_first(first, &[("Path".into(), r"C:\a;C:\b".into())]);
+        assert_eq!(
+            given,
+            OsString::from(r"C:\s\.citrate-sandbox\bin;C:\a;C:\b")
+        );
+        let inherited = path_with_first(first, &[]);
+        let mine = std::env::var_os("PATH").unwrap_or_default();
+        assert!(inherited
+            .to_string_lossy()
+            .starts_with(r"C:\s\.citrate-sandbox\bin"));
+        assert!(inherited
+            .to_string_lossy()
+            .ends_with(&*mine.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_missing_or_relative_stand_in_is_refused() {
+        let home = std::env::temp_dir();
+        assert!(git_stand_in(Path::new(r"relative\refuse.exe"), &home).is_err());
+        assert!(git_stand_in(Path::new(r"C:\no\such\citrate-sandbox-refuse.exe"), &home).is_err());
+    }
+
+    #[test]
+    fn a_null_device_failure_reads_as_the_refusal() {
+        let out = |code, err: &str| AgentOutput {
+            code,
+            stdout: Vec::new(),
+            stderr: err.as_bytes().to_vec(),
+        };
+        let git = "fatal: could not open '/dev/null' for reading and writing: Permission denied\n";
+        assert_eq!(
+            out(Some(128), git).refusal(),
+            Some(NEEDS_GIT_OR_NULL_DEVICE)
+        );
+        assert_eq!(
+            out(Some(0), git).refusal(),
+            None,
+            "a success is never a refusal"
+        );
+        assert_eq!(out(Some(1), "fatal: something else\n").refusal(), None);
     }
 
     #[test]
@@ -1656,10 +1963,38 @@ mod tests {
         assert_eq!(j.isolated.len(), 1);
         assert_eq!(j.isolated[0].explicit, vec![vec![0u8, 1]]);
         assert!(
-            parse_journal("{\"grant\":\"00\"}").is_none(),
+            parse_journal("{\"grant\":\"00\"}").is_err(),
             "no header, no journal"
         );
         assert_eq!(unhex16(&p), Some(w));
+    }
+
+    #[test]
+    fn a_damaged_journal_is_not_replayed() {
+        let w = wide(OsStr::new(r"C:\w"));
+        let p = hex16(&w);
+        let head = "{\"profile\":\"citrate.agent.1\",\"sid\":\"S-1-15-2-1-2-3-4-5-6-7\"}";
+        // A bad line that is not the last cannot be a torn write.
+        let middle = format!("{head}\n{{\"grant\":\"0\n{{\"grant\":\"{p}\"}}\n");
+        assert_eq!(
+            parse_journal(&middle).err().as_deref(),
+            Some("line 2 is damaged")
+        );
+        // A complete line with a value that does not decode.
+        let bad = format!("{head}\n{{\"grant\":\"zz\"}}\n");
+        assert_eq!(
+            parse_journal(&bad).err().as_deref(),
+            Some("line 2 is damaged")
+        );
+        // A line of a kind recovery does not know.
+        let unknown = format!("{head}\n{{\"other\":1}}\n");
+        assert!(parse_journal(&unknown).is_err());
+        // A torn header is no journal, not a torn last line.
+        assert!(parse_journal("{\"profile\":\"citr").is_err());
+        assert!(parse_journal("").is_err());
+        // Control: the same journal without the damage reads back.
+        let ok = format!("{head}\n{{\"grant\":\"{p}\"}}\n");
+        assert_eq!(parse_journal(&ok).expect("journal").grants, vec![w]);
     }
 
     #[test]
