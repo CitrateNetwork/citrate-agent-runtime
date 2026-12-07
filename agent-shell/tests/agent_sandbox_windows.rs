@@ -1121,3 +1121,89 @@ fn a_missing_git_stand_in_refuses_the_launch() {
         Ok(_) => panic!("started without its git stand-in"),
     }
 }
+
+// ------------------------------------------------------------------ the journal's own safety
+// Recovery rewrites permissions with the member's full rights, so the journal folder must be out
+// of every session's reach, and recovery replays only plain, intact files the member owns.
+
+fn journaled(dir: &Path) -> WindowsLimits {
+    WindowsLimits {
+        journal: Some(dir.to_path_buf()),
+        ..WindowsLimits::default()
+    }
+}
+
+#[test]
+fn a_journal_folder_a_session_could_reach_is_refused() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    for rel in ["wt\\journal", "home\\journal", "bin\\journal", "wt"] {
+        let dir = s.base.join(rel);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let r = wsb::spawn_agent(
+            "wsb-test",
+            &s.spec,
+            &probe_exe(&s.spec),
+            &probe_args(),
+            &env("exit0"),
+            &journaled(&dir),
+        );
+        match r {
+            Err(e) => assert!(e.contains("journal folder"), "{rel}: {e}"),
+            Ok(_) => panic!("{rel}: a session started with its journal in reach"),
+        }
+    }
+    // A folder that holds a session folder is in reach too.
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &s.spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &journaled(&s.base),
+    );
+    assert!(r.is_err(), "the base holds every session folder");
+    // Control: a journal folder outside every session folder works.
+    let ok = s.base.join("outside\\journal");
+    std::fs::create_dir_all(&ok).expect("mkdir");
+    assert_eq!(run_with(&s.spec, "exit0", &journaled(&ok)), 0);
+    assert_eq!(
+        std::fs::read_dir(&ok).expect("dir").count(),
+        0,
+        "a clean session removes its journal"
+    );
+}
+
+#[test]
+fn recovery_keeps_and_names_a_damaged_or_odd_journal() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let dir = s.base.join("outside\\journal");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let head = "{\"profile\":\"citrate.agent.0.0.0.gone\",\"sid\":\"S-1-15-2-1-2-3-4-5-6-7\"}";
+    std::fs::write(
+        dir.join("damaged.journal"),
+        format!("{head}\n{{\"grant\":\"0\n{{\"grant\":\"00\"}}\n"),
+    )
+    .expect("w");
+    std::fs::create_dir(dir.join("folder.journal")).expect("mkdir");
+    let e = wsb::recover_journals(&dir).expect_err("reported");
+    assert!(e.contains("damaged.journal (line 2 is damaged)"), "{e}");
+    assert!(e.contains("folder.journal (not a plain file)"), "{e}");
+    assert!(dir.join("damaged.journal").is_file(), "kept for review");
+    // A linked journal folder is refused outright.
+    let link = s.base.join("outside\\linked-journal");
+    let st = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&dir)
+        .status()
+        .expect("mklink");
+    assert!(st.success(), "junction created");
+    let e = wsb::recover_journals(&link).expect_err("refused");
+    assert!(e.contains("is a link"), "{e}");
+}
