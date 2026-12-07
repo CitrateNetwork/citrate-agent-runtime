@@ -16,10 +16,14 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use citrate_agent_shell::agent_sandbox::AgentSandboxSpec;
 use citrate_agent_shell::agent_sandbox_windows::{self as wsb, WindowsLimits};
+use citrate_agent_shell::windows_refusal::{
+    refusal_for, NEEDS_GIT_OR_NULL_DEVICE, REFUSED_EXIT_CODE,
+};
 
 const OP: &str = "CITRATE_WSB_OP";
 const ACCESS_DENIED: i32 = 5;
@@ -163,6 +167,34 @@ fn probe(op: &str) -> i32 {
             };
             done(run())
         }
+        // Runs `exe` (an absolute path, or a bare name looked up the way a tool does) with its
+        // standard error written to `errfile`; the program's exit code. Its stdin and stdout are
+        // pipes, never the null device.
+        ["capture", errfile, exe, args @ ..] => {
+            let out = std::process::Command::new(exe)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output();
+            match out {
+                Ok(o) => match std::fs::write(errfile, &o.stderr) {
+                    Ok(()) => o.status.code().unwrap_or(91),
+                    Err(e) => code(e),
+                },
+                Err(e) => code(e),
+            }
+        }
+        // Starts a child whose stdin is the null device (Rust's `Stdio::null()`); a failure to
+        // start is written to `errfile` (Rust reports it without a raw OS code, measured).
+        ["null-stdin", errfile] => match child("exit0").stdin(Stdio::null()).status() {
+            Ok(s) if s.success() => 0,
+            Ok(_) => 97,
+            Err(e) => match std::fs::write(errfile, format!("{e}")) {
+                Ok(()) => 95,
+                Err(e) => code(e),
+            },
+        },
         _ => 96,
     }
 }
@@ -933,5 +965,159 @@ fn the_session_leaves_every_permission_as_it_found_it() {
             !a.contains("S-1-15-2-") || b.contains("S-1-15-2-"),
             "{r}: {a}"
         );
+    }
+}
+
+// ------------------------------------------------------------------ git and the null device
+// Lead decision (c) for 0.6.0: on Windows git runs in Core only, and a sandboxed tool that needs
+// git or the null device gets one clear refusal.
+
+/// The runner's git (Git for Windows), whose install grants all application packages read.
+fn runner_git() -> Option<PathBuf> {
+    let git = ["C:\\Program Files\\Git\\cmd\\git.exe"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    if git.is_none() {
+        assert!(!required(), "git is not installed on this runner");
+        eprintln!("skipping: git is not installed on this runner");
+    }
+    git
+}
+
+/// The `citrate-sandbox-refuse` program: `CITRATE_WSB_REFUSE` (the standard-user CI leg copies it
+/// next to the suite), else the one cargo built with this suite.
+fn refusal_program() -> PathBuf {
+    std::env::var_os("CITRATE_WSB_REFUSE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_citrate-sandbox-refuse")))
+}
+
+/// Runs the probe's `capture` op in `spec` with `limits`; the exit code and the captured stderr.
+fn capture(
+    s: &Session,
+    spec: &AgentSandboxSpec,
+    limits: &WindowsLimits,
+    exe: &str,
+    args: &str,
+) -> (i32, Vec<u8>) {
+    let errfile = s.p("wt\\captured-stderr.txt");
+    let _ = std::fs::remove_file(&errfile);
+    let op = format!("capture|{errfile}|{exe}|{args}");
+    let c = run_with(spec, &op, limits);
+    let err = std::fs::read(&errfile).unwrap_or_default();
+    eprintln!("captured stderr: {}", String::from_utf8_lossy(&err).trim());
+    (c, err)
+}
+
+#[test]
+fn git_as_the_agent_program_is_refused_with_the_clear_message() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    for git in [
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\mingw64\\bin\\GIT.EXE",
+        "C:\\Program Files\\Git\\mingw64\\libexec\\git-core\\git-remote-https.exe",
+    ] {
+        let r = wsb::spawn_agent(
+            "wsb-test",
+            &s.spec,
+            Path::new(git),
+            &["--version".to_string()],
+            &[],
+            &WindowsLimits::default(),
+        );
+        match r {
+            Err(e) => assert_eq!(e, NEEDS_GIT_OR_NULL_DEVICE, "{git}"),
+            Ok(_) => panic!("{git} started inside the sandbox"),
+        }
+    }
+}
+
+#[test]
+fn a_tool_starting_git_by_name_gets_the_refusal() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let limits = WindowsLimits {
+        refusal_shim: Some(refusal_program()),
+        ..WindowsLimits::default()
+    };
+    // Control: the probe itself runs and captures under these limits.
+    assert_eq!(run_with(&s.spec, "exit0", &limits), 0);
+    let (c, err) = capture(&s, &s.spec, &limits, "git", "--version");
+    assert_eq!(c, REFUSED_EXIT_CODE, "the stand-in answered, not git");
+    assert_eq!(
+        String::from_utf8_lossy(&err).trim(),
+        NEEDS_GIT_OR_NULL_DEVICE
+    );
+    assert!(
+        !s.base.join("wt\\git.exe").exists(),
+        "the stand-in is placed in the scratch HOME, not the worktree"
+    );
+}
+
+#[test]
+fn real_git_inside_fails_on_the_null_device_and_reads_as_the_refusal() {
+    if !available() {
+        return;
+    }
+    let Some(git) = runner_git() else {
+        return;
+    };
+    let s = Session::new();
+    let git = git.to_string_lossy().into_owned();
+    // Without the stand-in, the real git starts and fails on the null device (measured).
+    let (c, err) = capture(&s, &s.spec, &WindowsLimits::default(), &git, "--version");
+    assert_ne!(c, 0, "git cannot run inside the sandbox in this version");
+    assert_eq!(
+        refusal_for(&err),
+        Some(NEEDS_GIT_OR_NULL_DEVICE),
+        "git's failure is recognised: {}",
+        String::from_utf8_lossy(&err)
+    );
+}
+
+#[test]
+fn a_child_on_the_null_device_cannot_start_inside() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    // Control: the same child starts with inherited (pipe) handles.
+    assert_eq!(run(&s.spec, "spawn"), 0);
+    // Characterization: the container cannot open NUL, so a child on Rust's Stdio::null() does
+    // not start (the spawn fails; the child never runs).
+    let errfile = s.p("wt\\null-stdin-error.txt");
+    assert_eq!(run(&s.spec, &format!("null-stdin|{errfile}")), 95);
+    let err = std::fs::read_to_string(&errfile).expect("the spawn error was recorded");
+    eprintln!("Stdio::null() inside the container: {err}");
+    assert!(!err.trim().is_empty());
+}
+
+#[test]
+fn a_missing_git_stand_in_refuses_the_launch() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let limits = WindowsLimits {
+        refusal_shim: Some(s.base.join("outside\\no-such-refuse.exe")),
+        ..WindowsLimits::default()
+    };
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &s.spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &limits,
+    );
+    match r {
+        Err(e) => assert!(e.contains("git stand-in"), "{e}"),
+        Ok(_) => panic!("started without its git stand-in"),
     }
 }
