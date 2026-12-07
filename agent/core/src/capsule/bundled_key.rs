@@ -24,3 +24,17 @@ pub const BUNDLED_PUBLISHER_KEY: [u8; 32] = [
 pub fn registry() -> StaticKeyRegistry {
     StaticKeyRegistry { bundled: Some(BUNDLED_PUBLISHER_KEY), managed: None }
 }
+
+/// L9-WP18: the bundled-tier ML-DSA-65 publisher key. `None` until the owner's key
+/// ceremony mints it (with the matching Ed25519 key above); pinning it is a one-line
+/// change here, after which every bundled capsule needs its dual signature too.
+pub const BUNDLED_PUBLISHER_PQ_KEY: Option<&[u8]> = None;
+
+/// The registry the dispatcher uses: [`registry`] plus the pinned PQ keys.
+pub fn dual_registry() -> crate::capsule::pq_sig::DualKeyRegistry {
+    crate::capsule::pq_sig::DualKeyRegistry {
+        classical: registry(),
+        bundled_pq: BUNDLED_PUBLISHER_PQ_KEY.map(<[u8]>::to_vec),
+        managed_pq: None,
+    }
+}

@@ -149,6 +149,11 @@ jobs:
           CARGO_INCREMENTAL: 0
           CITRATE_REQUIRE_APPCONTAINER: "1"
         run: cargo test -p citrate-agent-shell --test agent_sandbox_windows --locked -- --test-threads=1 --nocapture
+      - name: cargo test (egress pipe into the Windows agent sandbox, AppContainer required)
+        env:
+          CARGO_INCREMENTAL: 0
+          CITRATE_REQUIRE_APPCONTAINER: "1"
+        run: cargo test -p citrate-agent-egress --test pipe_windows --locked -- --test-threads=1 --nocapture
       # The member is a standard user, not the runner's elevated administrator: run the same suite
       # as a fresh local account in the Users group only, with its own profile (the files the
       # suite plants in USERPROFILE, LOCALAPPDATA and APPDATA are that account's).
@@ -172,9 +177,17 @@ jobs:
           $run = Join-Path $env:RUNNER_TEMP 'wsb-standard'
           New-Item -ItemType Directory -Force $run | Out-Null
           Copy-Item $exe (Join-Path $run 'suite.exe')
+          # The git stand-in (citrate-sandbox-refuse) cargo built with the suite (its folder depends on
+          # cargo's build-dir layout, so look it up; the newest copy is this build's).
+          $refuse = Get-ChildItem -Path target -Recurse -File -Filter 'citrate-sandbox-refuse.exe' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $refuse) { throw "cargo built no citrate-sandbox-refuse.exe under target" }
+          Copy-Item $refuse (Join-Path $run 'citrate-sandbox-refuse.exe')
           icacls $run /grant "${user}:(OI)(CI)M" | Out-Null
           # A new logon reads the machine environment, not this step's.
           [Environment]::SetEnvironmentVariable('CITRATE_REQUIRE_APPCONTAINER', '1', 'Machine')
+          [Environment]::SetEnvironmentVariable('CITRATE_WSB_REFUSE', (Join-Path $run 'citrate-sandbox-refuse.exe'), 'Machine')
+          $env:CITRATE_WSB_REFUSE = Join-Path $run 'citrate-sandbox-refuse.exe'
           $cred = New-Object System.Management.Automation.PSCredential($user, $secure)
           # Load (create) the account's profile once, then give the suite that profile's folders:
           # Start-Process passes this step's environment, not the account's.

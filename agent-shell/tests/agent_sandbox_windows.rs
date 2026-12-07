@@ -16,10 +16,14 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use citrate_agent_shell::agent_sandbox::AgentSandboxSpec;
 use citrate_agent_shell::agent_sandbox_windows::{self as wsb, WindowsLimits};
+use citrate_agent_shell::windows_refusal::{
+    refusal_for, NEEDS_GIT_OR_NULL_DEVICE, REFUSED_EXIT_CODE,
+};
 
 const OP: &str = "CITRATE_WSB_OP";
 const ACCESS_DENIED: i32 = 5;
@@ -75,6 +79,11 @@ fn probe(op: &str) -> i32 {
             0
         }
         ["exit0"] => 0,
+        // Runs a program (absolute path) with arguments; its exit code.
+        ["run", exe, args @ ..] => match std::process::Command::new(exe).args(args).status() {
+            Ok(st) => st.code().unwrap_or(91),
+            Err(e) => code(e),
+        },
         // Outside any sandbox: opens a journaled session for the worktree under <base>, starts a
         // sleeping agent in it, says so in <ready>, then waits to be killed mid-session.
         ["host", base, journal, ready] => {
@@ -158,6 +167,34 @@ fn probe(op: &str) -> i32 {
             };
             done(run())
         }
+        // Runs `exe` (an absolute path, or a bare name looked up the way a tool does) with its
+        // standard error written to `errfile`; the program's exit code. Its stdin and stdout are
+        // pipes, never the null device.
+        ["capture", errfile, exe, args @ ..] => {
+            let out = std::process::Command::new(exe)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output();
+            match out {
+                Ok(o) => match std::fs::write(errfile, &o.stderr) {
+                    Ok(()) => o.status.code().unwrap_or(91),
+                    Err(e) => code(e),
+                },
+                Err(e) => code(e),
+            }
+        }
+        // Starts a child whose stdin is the null device (Rust's `Stdio::null()`); a failure to
+        // start is written to `errfile` (Rust reports it without a raw OS code, measured).
+        ["null-stdin", errfile] => match child("exit0").stdin(Stdio::null()).status() {
+            Ok(s) if s.success() => 0,
+            Ok(_) => 97,
+            Err(e) => match std::fs::write(errfile, format!("{e}")) {
+                Ok(()) => 95,
+                Err(e) => code(e),
+            },
+        },
         _ => 96,
     }
 }
@@ -656,27 +693,168 @@ fn an_egress_port_is_refused_until_the_windows_channel_exists() {
     );
 }
 
+/// A real linked worktree made with the runner's git: `<base>\\repo` (one commit, an `info`
+/// folder in the admin folder) and `<base>\\wt`. Returns the spec and git's path.
+fn git_worktree(s: &Session) -> Option<(AgentSandboxSpec, PathBuf)> {
+    let git = ["C:\\Program Files\\Git\\cmd\\git.exe"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    let Some(git) = git else {
+        assert!(!required(), "git is not installed on this runner");
+        eprintln!("skipping: git is not installed on this runner");
+        return None;
+    };
+    let repo = s.base.join("outside\\repo");
+    let sh = |dir: &Path, args: &[&str]| {
+        let st = std::process::Command::new(&git)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "core.hooksPath=",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?}");
+    };
+    std::fs::create_dir(&repo).expect("mkdir");
+    sh(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a").expect("w");
+    sh(&repo, &["add", "a.txt"]);
+    sh(&repo, &["commit", "-q", "-m", "a"]);
+    // The worktree takes the place of the session's `wt` (created empty by Session::new).
+    std::fs::remove_dir(s.base.join("wt")).expect("rmdir");
+    sh(
+        &repo,
+        &["worktree", "add", "-q", "-b", "session", &s.p("wt")],
+    );
+    let common = canon(&repo.join(".git"));
+    let admin = canon(&common.join("worktrees\\wt"));
+    std::fs::create_dir_all(admin.join("info")).expect("info");
+    let mut spec = s.spec.clone();
+    spec.worktree = canon(&s.base.join("wt"));
+    spec.cwd = spec.worktree.clone();
+    // Git's own install is readable (it grants all application packages), so it needs no root.
+    spec.git = Some(citrate_agent_shell::agent_sandbox::GitLink {
+        common_dir: common,
+        admin_dir: admin,
+    });
+    Some((spec, git))
+}
+
 #[test]
-fn a_git_worktree_spec_is_refused_until_its_protections_exist() {
+fn a_git_worktree_keeps_its_shared_folder_and_admin_pointers_read_only() {
     if !available() {
         return;
     }
     let s = Session::new();
-    let mut spec = s.spec.clone();
-    spec.git = Some(citrate_agent_shell::agent_sandbox::GitLink {
-        common_dir: s.base.join("outside"),
-        admin_dir: s.base.join("outside"),
-    });
-    let exe = probe_exe(&s.spec);
+    let Some((spec, _git)) = git_worktree(&s) else {
+        return;
+    };
+    let admin = s.p("outside\\repo\\.git\\worktrees\\wt");
+    let common = s.p("outside\\repo\\.git");
+    assert!(
+        !Path::new(&format!("{admin}\\config.worktree")).exists(),
+        "no config.worktree before the session"
+    );
+    // Controls: the admin folder and the worktree are writable, the shared folder readable.
+    assert_eq!(run(&spec, &format!("write|{admin}\\ORIG_HEAD")), 0);
+    assert_eq!(run(&spec, &format!("write|{}", s.p("wt\\new.txt"))), 0);
+    assert_eq!(run(&spec, &format!("read|{common}\\config")), 0);
+    assert_eq!(run(&spec, &format!("read|{}", s.p("wt\\.git"))), 0);
+    for op in [
+        format!("write|{admin}\\HEAD"),
+        format!("write|{admin}\\index"),
+        format!("write|{admin}\\gitdir"),
+        format!("write|{admin}\\commondir"),
+        format!("write|{admin}\\config.worktree"),
+        format!("delete|{admin}\\HEAD"),
+        format!("write|{admin}\\info\\sparse-checkout"),
+        format!("write|{common}\\config"),
+        format!("write|{common}\\hooks\\pre-commit"),
+        format!("write|{common}\\refs\\heads\\evil"),
+        format!("write|{}", s.p("wt\\.git")),
+        format!("delete|{}", s.p("wt\\.git")),
+    ] {
+        assert_eq!(run(&spec, &op), ACCESS_DENIED, "{op}");
+    }
+    assert!(
+        !Path::new(&format!("{admin}\\config.worktree")).exists(),
+        "the session's stand-in is gone"
+    );
+}
+
+#[test]
+fn a_linked_admin_file_is_refused_not_followed() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let Some((spec, _git)) = git_worktree(&s) else {
+        return;
+    };
+    let locked = s.base.join("outside\\repo\\.git\\worktrees\\wt\\locked");
+    let st = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&locked)
+        .arg(s.base.join("outside"))
+        .status()
+        .expect("mklink");
+    assert!(st.success(), "junction created");
+    let before = sddl(&s.base.join("outside"));
     let r = wsb::spawn_agent(
         "wsb-test",
         &spec,
-        &exe,
+        &probe_exe(&s.spec),
         &probe_args(),
         &env("exit0"),
         &WindowsLimits::default(),
     );
-    assert!(r.is_err(), "refused before anything starts");
+    assert!(r.is_err(), "a junction at `locked` refuses the launch");
+    assert_eq!(
+        before,
+        sddl(&s.base.join("outside")),
+        "its target is left as it was"
+    );
+}
+
+/// Characterization (ADR finding 3): a capability-less AppContainer cannot open the null device.
+/// Every program that opens `NUL` fails inside the sandbox; git does at every start
+/// (`sanitize_stdfds`), so git cannot run inside it (measured below). If this ever passes, the
+/// git measurement must be revisited.
+#[test]
+fn the_null_device_is_closed_to_the_container() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    assert_eq!(run(&s.spec, "write|NUL"), ACCESS_DENIED);
+    assert_eq!(run(&s.spec, "read|NUL"), ACCESS_DENIED);
+}
+
+/// Measurement, printed and never asserted: git inside the sandbox (ADR: unmeasured until now).
+/// Measured on windows-2022 and windows-2025: exit 128, "could not open '/dev/null' for reading
+/// and writing: Permission denied" (the null device above). An owner decision is pending on how
+/// HIC-3 on Windows gets a working git.
+#[test]
+fn measure_git_inside_the_sandbox() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let Some((spec, git)) = git_worktree(&s) else {
+        return;
+    };
+    // On the elevated runner the repository is owned by the Administrators group, which git's
+    // ownership check may not count from inside the container.
+    let g = format!("run|{}|-c|safe.directory=*", git.display());
+    let status = run(&spec, &format!("{g}|status|--porcelain"));
+    eprintln!("MEASURE git status inside the AppContainer: {status}");
 }
 
 /// Measurement for L2-WP10 on Windows (the in-container forwarder): printed, never asserted.
@@ -787,6 +965,160 @@ fn the_session_leaves_every_permission_as_it_found_it() {
             !a.contains("S-1-15-2-") || b.contains("S-1-15-2-"),
             "{r}: {a}"
         );
+    }
+}
+
+// ------------------------------------------------------------------ git and the null device
+// Lead decision (c) for 0.6.0: on Windows git runs in Core only, and a sandboxed tool that needs
+// git or the null device gets one clear refusal.
+
+/// The runner's git (Git for Windows), whose install grants all application packages read.
+fn runner_git() -> Option<PathBuf> {
+    let git = ["C:\\Program Files\\Git\\cmd\\git.exe"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    if git.is_none() {
+        assert!(!required(), "git is not installed on this runner");
+        eprintln!("skipping: git is not installed on this runner");
+    }
+    git
+}
+
+/// The `citrate-sandbox-refuse` program: `CITRATE_WSB_REFUSE` (the standard-user CI leg copies it
+/// next to the suite), else the one cargo built with this suite.
+fn refusal_program() -> PathBuf {
+    std::env::var_os("CITRATE_WSB_REFUSE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_citrate-sandbox-refuse")))
+}
+
+/// Runs the probe's `capture` op in `spec` with `limits`; the exit code and the captured stderr.
+fn capture(
+    s: &Session,
+    spec: &AgentSandboxSpec,
+    limits: &WindowsLimits,
+    exe: &str,
+    args: &str,
+) -> (i32, Vec<u8>) {
+    let errfile = s.p("wt\\captured-stderr.txt");
+    let _ = std::fs::remove_file(&errfile);
+    let op = format!("capture|{errfile}|{exe}|{args}");
+    let c = run_with(spec, &op, limits);
+    let err = std::fs::read(&errfile).unwrap_or_default();
+    eprintln!("captured stderr: {}", String::from_utf8_lossy(&err).trim());
+    (c, err)
+}
+
+#[test]
+fn git_as_the_agent_program_is_refused_with_the_clear_message() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    for git in [
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\mingw64\\bin\\GIT.EXE",
+        "C:\\Program Files\\Git\\mingw64\\libexec\\git-core\\git-remote-https.exe",
+    ] {
+        let r = wsb::spawn_agent(
+            "wsb-test",
+            &s.spec,
+            Path::new(git),
+            &["--version".to_string()],
+            &[],
+            &WindowsLimits::default(),
+        );
+        match r {
+            Err(e) => assert_eq!(e, NEEDS_GIT_OR_NULL_DEVICE, "{git}"),
+            Ok(_) => panic!("{git} started inside the sandbox"),
+        }
+    }
+}
+
+#[test]
+fn a_tool_starting_git_by_name_gets_the_refusal() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let limits = WindowsLimits {
+        refusal_shim: Some(refusal_program()),
+        ..WindowsLimits::default()
+    };
+    // Control: the probe itself runs and captures under these limits.
+    assert_eq!(run_with(&s.spec, "exit0", &limits), 0);
+    let (c, err) = capture(&s, &s.spec, &limits, "git", "--version");
+    assert_eq!(c, REFUSED_EXIT_CODE, "the stand-in answered, not git");
+    assert_eq!(
+        String::from_utf8_lossy(&err).trim(),
+        NEEDS_GIT_OR_NULL_DEVICE
+    );
+    assert!(
+        !s.base.join("wt\\git.exe").exists(),
+        "the stand-in is placed in the scratch HOME, not the worktree"
+    );
+}
+
+#[test]
+fn real_git_inside_fails_on_the_null_device_and_reads_as_the_refusal() {
+    if !available() {
+        return;
+    }
+    let Some(git) = runner_git() else {
+        return;
+    };
+    let s = Session::new();
+    let git = git.to_string_lossy().into_owned();
+    // Without the stand-in, the real git starts and fails on the null device (measured).
+    let (c, err) = capture(&s, &s.spec, &WindowsLimits::default(), &git, "--version");
+    assert_ne!(c, 0, "git cannot run inside the sandbox in this version");
+    assert_eq!(
+        refusal_for(&err),
+        Some(NEEDS_GIT_OR_NULL_DEVICE),
+        "git's failure is recognised: {}",
+        String::from_utf8_lossy(&err)
+    );
+}
+
+#[test]
+fn a_child_on_the_null_device_cannot_start_inside() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    // Control: the same child starts with inherited (pipe) handles.
+    assert_eq!(run(&s.spec, "spawn"), 0);
+    // Characterization: the container cannot open NUL, so a child on Rust's Stdio::null() does
+    // not start (the spawn fails; the child never runs).
+    let errfile = s.p("wt\\null-stdin-error.txt");
+    assert_eq!(run(&s.spec, &format!("null-stdin|{errfile}")), 95);
+    let err = std::fs::read_to_string(&errfile).expect("the spawn error was recorded");
+    eprintln!("Stdio::null() inside the container: {err}");
+    assert!(!err.trim().is_empty());
+}
+
+#[test]
+fn a_missing_git_stand_in_refuses_the_launch() {
+    if !available() {
+        return;
+    }
+    let s = Session::new();
+    let limits = WindowsLimits {
+        refusal_shim: Some(s.base.join("outside\\no-such-refuse.exe")),
+        ..WindowsLimits::default()
+    };
+    let r = wsb::spawn_agent(
+        "wsb-test",
+        &s.spec,
+        &probe_exe(&s.spec),
+        &probe_args(),
+        &env("exit0"),
+        &limits,
+    );
+    match r {
+        Err(e) => assert!(e.contains("git stand-in"), "{e}"),
+        Ok(_) => panic!("started without its git stand-in"),
     }
 }
 

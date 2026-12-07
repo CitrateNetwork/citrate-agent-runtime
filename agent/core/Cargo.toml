@@ -67,6 +67,10 @@ base64 = "0.22"
 # WIT imports (the linker's job is to enforce the static analysis at
 # instantiation time).
 ed25519-dalek = { version = "2.1", features = ["std"] }
+# L9-WP18: capsule dual signatures (Ed25519 + ML-DSA-65, FIPS 204), verify only.
+# `sign` is enabled for tests alone (dev-dependency below): the runtime never signs.
+# Rule 12: the citrate-federation [[drift]] row (agent-runtime -> citrate-pqc) lands first.
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc.git", rev = "e77478f91f075fe54640a237ec205988015f6312", default-features = false, features = ["sig"] }
 
 # CIT-AGENT-3c — wasmtime engine + per-capsule linker.
 # REM-12 (2026-05-23 sprint): bumped 26 → 45 to close the F-04 cluster.
@@ -84,7 +88,9 @@ ed25519-dalek = { version = "2.1", features = ["std"] }
 # on-disk compilation cache (no `Config::cache` / `CacheConfig` call), and
 # the cache crate holds zstd at 0.13 (RUSTSEC-2026-0391/0398/0403). Every
 # other default is kept so engine behaviour is unchanged.
-wasmtime = { version = "49.0.7", default-features = false, features = [
+# 2026-12-07: 49.0.7 -> 50.0.4 for the RUSTSEC-2026-0633..0648 wasmtime/Cranelift set (the
+# 49.x line has no patched release; 50.0.4 is the nearest fixed line).
+wasmtime = { version = "50.0.4", default-features = false, features = [
     "addr2line",
     "anyhow",
     "async",
@@ -111,7 +117,7 @@ wasmtime = { version = "49.0.7", default-features = false, features = [
     "wat",
     "wit-parser",
 ] }
-wasmtime-wasi = "49.0.7"
+wasmtime-wasi = "50.0.4"
 # wasmtime-wasi-io is a peer crate of wasmtime-wasi that hosts the
 # `wasi:io/error` binding. Required to wire io::error per-subsystem
 # in linker.rs (the wasmtime-wasi internal HasIo marker is private,
@@ -119,7 +125,7 @@ wasmtime-wasi = "49.0.7"
 # floor 49.0.2 for RUSTSEC-2026-0321..0327 (wasmtime + wasmtime-wasi);
 # floor 49.0.7 for RUSTSEC-2026-0566..0573 (wasmtime, fixed in 49.0.6) and
 # RUSTSEC-2026-0587 (wasmtime-wasi, fixed in 49.0.7). All three crates move together.
-wasmtime-wasi-io = "49.0.7"
+wasmtime-wasi-io = "50.0.4"
 # HUP-S2.5 — capsule WASI preopens are scoped to live folder grants. In-repo
 # path crate (agent-grants -> agent-guard); keyless, nothing in it signs.
 citrate-agent-grants = { path = "../../agent-grants" }
@@ -130,6 +136,9 @@ citrate-agent-guard = { path = "../../agent-guard" }
 citrate-agent-anchor = { path = "../../agent-anchor" }
 
 [dev-dependencies]
+# L9-WP18: test keys and signing for the capsule dual-signature tests only.
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc.git", rev = "e77478f91f075fe54640a237ec205988015f6312", default-features = false, features = ["sig", "sign"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 tokio = { version = "1", features = ["full", "test-util", "macros"] }
 # WAT → WASM at test time for the CIT-AGENT-3d component-instantiation
 # tests. Bumped alongside wasmtime to maintain WAT parser compatibility

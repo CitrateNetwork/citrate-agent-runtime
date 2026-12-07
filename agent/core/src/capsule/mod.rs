@@ -22,6 +22,7 @@ pub mod filesystem;
 pub mod linker;
 pub mod manifest;
 pub mod pack;
+pub mod pq_sig;
 pub mod prod_impls;
 pub mod sandbox;
 pub mod tiers;
@@ -138,6 +139,14 @@ impl Capsule {
         tiers::verify_signature(
             &capsule.manifest.capsule.content_hash,
             sig,
+            capsule.manifest.signing.tier,
+            registry,
+        )?;
+        // L9-WP18: once a PQ publisher key is pinned for the tier, the dual
+        // signature is required as well (never instead of publisher.sig).
+        pq_sig::verify_pinned(
+            &capsule.manifest.capsule.content_hash,
+            &capsule.archive.signatures,
             capsule.manifest.signing.tier,
             registry,
         )?;
