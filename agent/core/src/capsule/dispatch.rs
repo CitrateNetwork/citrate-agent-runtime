@@ -16,6 +16,7 @@ use crate::capsule::manifest::Manifest;
 use crate::capsule::wasm::EngineFactory;
 use crate::capsule::allowlist::FleetAllowlist;
 use crate::capsule::sandbox::{SandboxPlan, SandboxProvider};
+use crate::capsule::tiers::PublicKeyRegistry;
 use crate::capsule::{archive, bundled_key, Capsule};
 use crate::error::AgentError;
 use std::collections::{HashMap, HashSet};
@@ -151,6 +152,46 @@ impl CapsuleDispatch {
         eth_send_dispatcher: Option<Arc<dyn EthSendDispatcher>>,
         approval_gate: Option<Arc<dyn ApprovalGate>>,
     ) -> Result<Self, AgentError> {
+        Self::load_verified(
+            dir,
+            allowlist,
+            &bundled_key::dual_registry(),
+            eth_call_dispatcher,
+            eth_send_dispatcher,
+            approval_gate,
+        )
+    }
+
+    /// CAPSULE-PQ test fixture path: [`Self::load_from_dir_with_allowlist`] under an explicit
+    /// key registry (the throwaway keys of `capsule::test_fleet`). Unit tests only: every
+    /// non-test caller loads under the compiled-in keys of [`bundled_key::dual_registry`].
+    #[cfg(test)]
+    pub(crate) fn load_from_dir_with_keys(
+        dir: &Path,
+        allowlist: &FleetAllowlist,
+        registry: &dyn PublicKeyRegistry,
+        eth_call_dispatcher: Option<Arc<dyn EthCallDispatcher>>,
+        eth_send_dispatcher: Option<Arc<dyn EthSendDispatcher>>,
+        approval_gate: Option<Arc<dyn ApprovalGate>>,
+    ) -> Result<Self, AgentError> {
+        Self::load_verified(
+            dir,
+            allowlist,
+            registry,
+            eth_call_dispatcher,
+            eth_send_dispatcher,
+            approval_gate,
+        )
+    }
+
+    fn load_verified(
+        dir: &Path,
+        allowlist: &FleetAllowlist,
+        registry: &dyn PublicKeyRegistry,
+        eth_call_dispatcher: Option<Arc<dyn EthCallDispatcher>>,
+        eth_send_dispatcher: Option<Arc<dyn EthSendDispatcher>>,
+        approval_gate: Option<Arc<dyn ApprovalGate>>,
+    ) -> Result<Self, AgentError> {
         let engine = EngineFactory::build()?;
         // RM-E.2 / AGENT_RUNTIME-002: arm the background epoch ticker so the
         // per-call deadline in `call_raw` is no longer inert.
@@ -158,7 +199,6 @@ impl CapsuleDispatch {
         let mut capsules = HashMap::new();
         let mut unverified = HashSet::new();
         let mut refused = HashMap::new();
-        let registry = bundled_key::dual_registry();
         let entries = std::fs::read_dir(dir)
             .map_err(|e| AgentError::Capsule(format!("read capsule dir {dir:?}: {e}")))?;
         for entry in entries {
@@ -186,7 +226,7 @@ impl CapsuleDispatch {
                 // of the fleet still loads.
                 let verified = std::fs::File::open(&cps_path)
                     .map_err(|e| AgentError::Capsule(format!("open {cps_path:?}: {e}")))
-                    .and_then(|file| Capsule::from_archive_verified(file, &registry));
+                    .and_then(|file| Capsule::from_archive_verified(file, registry));
                 let capsule = match verified {
                     Ok(c) => c,
                     Err(e) => {
@@ -744,6 +784,7 @@ fn val_to_json(v: &wasmtime::component::Val) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capsule::test_fleet;
     use std::path::PathBuf;
 
     fn capsules_root() -> PathBuf {
@@ -836,36 +877,55 @@ mod tests {
         zstd::encode_all(&tar_buf[..], 3).expect("zstd")
     }
 
-    /// A fleet dir with `hello` replaced by `hello_cps` and a good copy of
+    // ── CAPSULE-PQ: behaviour tests run on the test fleet ──
+    //
+    // `capsule::test_fleet` re-signs the shipped archives (same bodies, manifests and
+    // content hashes, so the compiled-in allowlist admits them) with throwaway Ed25519 +
+    // ML-DSA-65 keys, and its registry pins both, so every load below runs the full
+    // RequireBoth path without any production seed. Whether the SHIPPED archives verify
+    // under the compiled-in keys is the one gate test,
+    // `shipped_fleet_loads_verified_no_override`.
+
+    /// Load `dir` under the test fleet's keys and the compiled-in allowlist.
+    fn load_test_fleet(dir: &Path) -> Result<CapsuleDispatch, AgentError> {
+        load_test_fleet_with(dir, &FleetAllowlist::bundled())
+    }
+
+    fn load_test_fleet_with(
+        dir: &Path,
+        allowlist: &FleetAllowlist,
+    ) -> Result<CapsuleDispatch, AgentError> {
+        CapsuleDispatch::load_from_dir_with_keys(
+            dir,
+            allowlist,
+            &test_fleet::registry(),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// The test fleet's `hello`: the shipped archive re-signed by the throwaway keys.
+    fn test_hello_cps() -> Vec<u8> {
+        test_fleet::resigned(&capsules_root().join("hello").join("hello.cps"))
+    }
+
+    /// A fleet dir with `hello` replaced by `hello_cps` and a good (test-fleet) copy of
     /// `echo-chain`.
     fn fleet_with_hello(hello_cps: &[u8]) -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        for name in ["hello", "echo-chain"] {
-            let src = capsules_root().join(name);
-            let dst = tmp.path().join(name);
-            std::fs::create_dir_all(&dst).expect("mkdir");
-            for f in ["manifest.toml", "capsule.wasm"] {
-                std::fs::copy(src.join(f), dst.join(f)).expect("copy");
-            }
-            let cps = format!("{name}.cps");
-            if name == "hello" {
-                std::fs::write(dst.join(&cps), hello_cps).expect("write");
-            } else {
-                std::fs::copy(src.join(&cps), dst.join(&cps)).expect("copy");
-            }
-        }
+        let tmp = test_fleet::fleet_copy(&capsules_root(), Some(&["hello", "echo-chain"]));
+        std::fs::write(tmp.path().join("hello").join("hello.cps"), hello_cps).expect("write");
         tmp
     }
 
     fn shipped_hello() -> archive::ArchiveContents {
-        let bytes = std::fs::read(capsules_root().join("hello").join("hello.cps")).expect("read");
-        archive::read_archive(&bytes[..]).expect("shipped hello reads")
+        archive::read_archive(&test_hello_cps()[..]).expect("test hello reads")
     }
 
     fn assert_hello_refused(hello_cps: &[u8], why: &str) {
         let tmp = fleet_with_hello(hello_cps);
-        let dispatch = CapsuleDispatch::load_from_dir(tmp.path(), None, None, None)
-            .expect("one bad archive does not take down the fleet");
+        let dispatch =
+            load_test_fleet(tmp.path()).expect("one bad archive does not take down the fleet");
         assert!(
             dispatch.has("echo-chain"),
             "{why}: the good capsule still loads"
@@ -887,12 +947,52 @@ mod tests {
 
     #[test]
     fn shipped_capsules_load_verified_hup_s2_5() {
-        let tmp = fleet_with_hello(
-            &std::fs::read(capsules_root().join("hello").join("hello.cps")).expect("read"),
-        );
-        let dispatch = CapsuleDispatch::load_from_dir(tmp.path(), None, None, None).expect("loads");
+        let tmp = fleet_with_hello(&test_hello_cps());
+        let dispatch = load_test_fleet(tmp.path()).expect("loads");
         assert!(dispatch.has("hello") && dispatch.has("echo-chain"));
         assert!(dispatch.refused_capsules().is_empty());
+    }
+
+    /// CAPSULE-PQ: the test fleet really runs the pinned path. Its registry pins an
+    /// ML-DSA-65 key, and its archives carry `SIGNATURES/publisher.dual`.
+    #[test]
+    fn the_test_fleet_pins_a_throwaway_pq_key_capsule_pq() {
+        use crate::capsule::manifest::SigningTier;
+        let registry = test_fleet::registry();
+        assert!(registry
+            .pq_publisher_key_for(SigningTier::Bundled)
+            .is_some());
+        assert_ne!(
+            registry.publisher_key_for(SigningTier::Bundled),
+            Some(&bundled_key::BUNDLED_PUBLISHER_KEY),
+            "throwaway keys, never the compiled-in publisher key"
+        );
+        assert!(shipped_hello()
+            .signatures
+            .contains_key(crate::capsule::pq_sig::CAPSULE_DUAL_SIG_FILE));
+    }
+
+    /// CAPSULE-PQ: with the PQ key pinned, an archive that carries only the classical
+    /// signature (by the right Ed25519 key) is refused and named; the rest of the fleet
+    /// loads. This is what the shipped fleet looks like to a runtime that pins the
+    /// ceremony key before the fleet is re-signed.
+    #[test]
+    fn a_classical_only_capsule_is_refused_once_the_pq_key_is_pinned_capsule_pq() {
+        let hello = shipped_hello();
+        let source = crate::capsule::pack::CapsuleSource {
+            manifest_toml: String::from_utf8(hello.manifest.clone()).expect("utf8"),
+            wit: hello.wit.clone(),
+            wasm: hello.wasm.clone(),
+            procedure: hello.procedure.clone(),
+            gherkin: hello.gherkin.clone(),
+            specs: hello.specs.clone(),
+        };
+        let classical_only = test_fleet::sign_classical_only(&source);
+        assert_hello_refused(&classical_only, "classical only");
+        let tmp = fleet_with_hello(&classical_only);
+        let dispatch = load_test_fleet(tmp.path()).expect("loads");
+        let reason = &dispatch.refused_capsules()["hello"];
+        assert!(reason.contains("pq signature required"), "{reason}");
     }
 
     #[test]
@@ -954,7 +1054,8 @@ mod tests {
                 )))
             }
         }
-        let dispatch = CapsuleDispatch::load_from_dir(&capsules_root(), None, None, None)
+        let fleet = test_fleet::fleet_copy(&capsules_root(), None);
+        let dispatch = load_test_fleet(fleet.path())
             .expect("loads")
             .with_sandbox(Arc::new(Refuse));
         let err = dispatch
@@ -990,7 +1091,8 @@ mod tests {
                 Ok(SandboxPlan::deny_all())
             }
         }
-        let dispatch = CapsuleDispatch::load_from_dir(&capsules_root(), None, None, None)
+        let fleet = test_fleet::fleet_copy(&capsules_root(), None);
+        let dispatch = load_test_fleet(fleet.path())
             .expect("loads")
             .with_sandbox(Arc::new(Refuse("dispatch default")));
         let args = serde_json::json!({ "name": "member" });
@@ -1021,7 +1123,7 @@ mod tests {
         )
         .expect("write");
         std::fs::write(loose.join("capsule.wasm"), b"\x00asm\x01\x00\x00\x00").expect("write");
-        let dispatch = CapsuleDispatch::load_from_dir(tmp.path(), None, None, None).expect("loads");
+        let dispatch = load_test_fleet(tmp.path()).expect("loads");
         assert!(dispatch.is_runnable("echo-chain"));
         assert!(dispatch.has("loosecap") && !dispatch.is_runnable("loosecap"));
         assert!(!dispatch.is_runnable("hello"), "refused at load");
@@ -1033,9 +1135,7 @@ mod tests {
     /// member could be asked to consent to it.
     #[test]
     fn a_capsule_declaring_private_egress_is_refused_at_load_hup_s2_5() {
-        let tmp = fleet_with_hello(
-            &std::fs::read(capsules_root().join("hello").join("hello.cps")).expect("read"),
-        );
+        let tmp = fleet_with_hello(&test_hello_cps());
         let cap = tmp.path().join("metadata-reader");
         std::fs::create_dir_all(&cap).expect("mkdir");
         std::fs::write(
@@ -1047,7 +1147,7 @@ mod tests {
         )
         .expect("write");
         std::fs::write(cap.join("capsule.wasm"), b"\x00asm\x01\x00\x00\x00").expect("write");
-        let dispatch = CapsuleDispatch::load_from_dir(tmp.path(), None, None, None).expect("loads");
+        let dispatch = load_test_fleet(tmp.path()).expect("loads");
         assert!(dispatch.has("hello"), "the rest of the fleet still loads");
         assert!(!dispatch.has("metadata-reader"));
         let reason = dispatch
@@ -1082,18 +1182,12 @@ tier = "bundled"
         )
     }
 
-    /// Loading the full BFR-INT-12 fleet from disk: all 7 capsules
-    /// present + correctly named.
+    /// Loading the full BFR-INT-12 fleet (the test fleet: the shipped archives
+    /// re-signed by the throwaway keys): all 7 tool capsules present + correctly named.
     #[test]
     fn load_full_fleet() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let capsules_root = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("walk up to citrate_v0.01.1/")
-            .join("capsules");
-        let dispatch = CapsuleDispatch::load_from_dir(&capsules_root, None, None, None)
-            .expect("loads cleanly");
+        let fleet = test_fleet::fleet_copy(&capsules_root(), None);
+        let dispatch = load_test_fleet(fleet.path()).expect("loads cleanly");
         let names = dispatch.capsule_names();
         // 7 BFR-INT-12 tool capsules + 2 supporting capsules
         // (hello, echo-chain). PBA-L6b-015: the eth-sender-test capsule
@@ -1192,10 +1286,14 @@ tier = "bundled"
     /// admitted (nothing refused), every allowlisted name ships, and no
     /// test-only capsule sits in the fleet dir. Re-packing a capsule without
     /// updating the allowlist (or vice versa) fails here.
+    ///
+    /// CAPSULE-PQ: checked on the test fleet, which carries the shipped archives' exact
+    /// bodies, manifests and content hashes (only the signatures differ), so a body or
+    /// allowlist drift fails here whatever key signed the shipped fleet.
     #[test]
     fn bundled_allowlist_matches_the_shipped_fleet_pba_l6b_015() {
-        let dispatch = CapsuleDispatch::load_from_dir(&capsules_root(), None, None, None)
-            .expect("fleet loads");
+        let fleet = test_fleet::fleet_copy(&capsules_root(), None);
+        let dispatch = load_test_fleet(fleet.path()).expect("fleet loads");
         assert!(
             dispatch.refused_capsules().is_empty(),
             "shipped capsules refused by the allowlist: {:?}",
@@ -1218,13 +1316,11 @@ tier = "bundled"
     /// a reason, and an explicit allowlist can admit it (fixture path).
     #[test]
     fn refused_capsule_reports_the_allowlist_reason_pba_l6b_015() {
-        let fixtures = capsules_root()
-            .parent()
-            .expect("repo root")
-            .join("test-fixtures")
-            .join("capsules");
-        let dispatch =
-            CapsuleDispatch::load_from_dir(&fixtures, None, None, None).expect("fixtures load");
+        // CAPSULE-PQ: the test-fixtures capsule, re-signed by the test fleet's keys (a test
+        // capsule is never signed with a release key).
+        let fixture_fleet = test_fleet::fleet_copy(&test_fleet::fixtures_root(), None);
+        let fixtures = fixture_fleet.path();
+        let dispatch = load_test_fleet(fixtures).expect("fixtures load");
         assert!(!dispatch.has("eth-sender-test"));
         let err = dispatch
             .call_json("eth-sender-test", &serde_json::json!({}))
@@ -1239,14 +1335,7 @@ tier = "bundled"
                     "sha256:f6364f40f252d5212a3bc3f203ccf4019dfb8850ce96bfb5c67ecedcbffd8086".into(),
                 ],
             }]);
-        let dispatch = CapsuleDispatch::load_from_dir_with_allowlist(
-            &fixtures,
-            &fixture_list,
-            None,
-            None,
-            None,
-        )
-        .expect("fixtures load");
+        let dispatch = load_test_fleet_with(fixtures, &fixture_list).expect("fixtures load");
         assert!(dispatch.has("eth-sender-test"));
         // Same build, but the floor raised above it: rollback refused.
         let raised = FleetAllowlist::from_entries(vec![crate::capsule::allowlist::AllowEntry {
@@ -1256,34 +1345,38 @@ tier = "bundled"
                 "sha256:f6364f40f252d5212a3bc3f203ccf4019dfb8850ce96bfb5c67ecedcbffd8086".into(),
             ],
         }]);
-        let dispatch =
-            CapsuleDispatch::load_from_dir_with_allowlist(&fixtures, &raised, None, None, None)
-                .expect("fixtures load");
+        let dispatch = load_test_fleet_with(fixtures, &raised).expect("fixtures load");
         assert!(!dispatch.has("eth-sender-test"));
         assert!(dispatch.refused_capsules()["eth-sender-test"].contains("below the allowlist floor"));
     }
 
+    /// THE GATE for the shipped fleet. CIT-AGENT-3e: the in-tree fleet is packed + signed
+    /// (.cps), so it loads through the verified path with an EMPTY unverified set and no env
+    /// override. CAPSULE-PQ: it loads under the compiled-in keys (`bundled_key::dual_registry`,
+    /// the production loader), so once `BUNDLED_PUBLISHER_PQ_KEY` pins a key this passes only
+    /// after the fleet is re-signed with that key's seed (`scripts/repack-capsule-fleet.sh`,
+    /// an owner step). Every allowlisted capsule must be runnable; nothing may be refused.
     #[test]
     fn shipped_fleet_loads_verified_no_override() {
-        // CIT-AGENT-3e: the in-tree fleet is now packed + signed (.cps), so it loads
-        // through the verified path with an EMPTY unverified set and no env override.
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let capsules_root = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("walk up to repo root")
-            .join("capsules");
-        let dispatch = CapsuleDispatch::load_from_dir(&capsules_root, None, None, None)
+        let dispatch = CapsuleDispatch::load_from_dir(&capsules_root(), None, None, None)
             .expect("signed fleet loads cleanly");
+        assert!(
+            dispatch.refused_capsules().is_empty(),
+            "the shipped .cps fleet does not verify under the compiled-in publisher keys \
+             (re-sign it with scripts/repack-capsule-fleet.sh after a key pin): {:?}",
+            dispatch.refused_capsules()
+        );
         assert!(
             dispatch.unverified.is_empty(),
             "the signed .cps fleet must load fully verified; unverified: {:?}",
             dispatch.unverified
         );
-        assert!(
-            dispatch.has("hello"),
-            "fleet loaded via the verified .cps path"
-        );
+        for name in FleetAllowlist::bundled().names() {
+            assert!(
+                dispatch.is_runnable(name),
+                "{name} must load via the verified .cps path"
+            );
+        }
     }
 
     #[test]
@@ -1464,9 +1557,16 @@ tier = "bundled"
             }
         }
         let rec = Arc::new(Recorder::default());
-        let dispatch =
-            CapsuleDispatch::load_from_dir(&capsules_root(), Some(rec.clone()), None, None)
-                .expect("fleet loads");
+        let fleet = test_fleet::fleet_copy(&capsules_root(), Some(&["echo-chain"]));
+        let dispatch = CapsuleDispatch::load_from_dir_with_keys(
+            fleet.path(),
+            &FleetAllowlist::bundled(),
+            &test_fleet::registry(),
+            Some(rec.clone()),
+            None,
+            None,
+        )
+        .expect("fleet loads");
         let to: Vec<u64> = hex::decode("4a86659BDab24dc444C72fbbaD4cd83491820E40")
             .expect("hex")
             .into_iter()
