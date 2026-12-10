@@ -310,10 +310,20 @@ fn the_encoding_is_exact_length_and_round_trips() {
     assert_eq!(decode(&bytes).expect("decode"), sig);
 }
 
+/// Replaces `the_bundled_tier_pins_no_pq_key_before_the_ceremony`. The soak key sitting
+/// (2026-12-10, `ceremony_kind` soak) minted the bundled-tier ML-DSA-65 publisher key. Source:
+/// `release.capsule_mldsa_pub` of the sitting's outputs file (POST-import sha256
+/// baeb62b99b77c92d78b72b88ea59296efe4f9664bd98d937ef21bcc4159c81af). The shipped registry
+/// pins exactly that key (SHA-256 of its 1952 bytes) for the bundled tier and none for the
+/// managed tier, so every bundled capsule needs its dual signature (`RequireBoth`).
 #[test]
-fn the_bundled_tier_pins_no_pq_key_before_the_ceremony() {
-    // Production PQ keys come from the owner's ceremony. Until then the shipped
-    // registry pins none, so the fleet keeps loading on its classical signature.
+fn the_bundled_tier_pins_the_soak_sitting_capsule_key() {
     let r = citrate_agent_core::capsule::bundled_key::dual_registry();
-    assert!(r.bundled_pq.is_none() && r.managed_pq.is_none());
+    let pq = r.bundled_pq.as_deref().expect("bundled-tier PQ key pinned");
+    assert_eq!(pq.len(), PqSigAlg::MlDsa65.public_key_len());
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(pq)),
+        "4e0a4d7f33559aa6fe412bb352abbde13261000371b78e1de2ce41919c2f7710"
+    );
+    assert!(r.managed_pq.is_none());
 }
