@@ -316,9 +316,21 @@ fn the_encoding_is_exact_length_and_round_trips() {
 /// baeb62b99b77c92d78b72b88ea59296efe4f9664bd98d937ef21bcc4159c81af). The shipped registry
 /// pins exactly that key (SHA-256 of its 1952 bytes) for the bundled tier and none for the
 /// managed tier, so every bundled capsule needs its dual signature (`RequireBoth`).
+///
+/// CAPSULE-PQ: the classical half is pinned too. No staging Ed25519 seed exists in 1Password,
+/// so the lead minted a new capsule Ed25519 key sitting-style on 2026-12-10 (1Password
+/// citrate-soak item `soak-capsule-ed25519`, public key
+/// 49c62bf0c22791c79ab950d4ea6921b3124b72490820830f971c9a2194b926a6). The registry pins exactly
+/// that key (SHA-256 of its 32 bytes) for the bundled tier.
 #[test]
 fn the_bundled_tier_pins_the_soak_sitting_capsule_key() {
+    let ed = citrate_agent_core::capsule::bundled_key::BUNDLED_PUBLISHER_KEY;
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(ed)),
+        "be8644ad45cd42cfaaa2334965ce43549b5a004ba535b242fcaa2b83c89b38f9"
+    );
     let r = citrate_agent_core::capsule::bundled_key::dual_registry();
+    assert_eq!(r.classical.bundled, Some(ed));
     let pq = r.bundled_pq.as_deref().expect("bundled-tier PQ key pinned");
     assert_eq!(pq.len(), PqSigAlg::MlDsa65.public_key_len());
     assert_eq!(
