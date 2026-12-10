@@ -16,6 +16,7 @@ use crate::capsule::manifest::Manifest;
 use crate::capsule::wasm::EngineFactory;
 use crate::capsule::allowlist::FleetAllowlist;
 use crate::capsule::sandbox::{SandboxPlan, SandboxProvider};
+use crate::capsule::tiers::PublicKeyRegistry;
 use crate::capsule::{archive, bundled_key, Capsule};
 use crate::error::AgentError;
 use std::collections::{HashMap, HashSet};
@@ -151,6 +152,46 @@ impl CapsuleDispatch {
         eth_send_dispatcher: Option<Arc<dyn EthSendDispatcher>>,
         approval_gate: Option<Arc<dyn ApprovalGate>>,
     ) -> Result<Self, AgentError> {
+        Self::load_verified(
+            dir,
+            allowlist,
+            &bundled_key::dual_registry(),
+            eth_call_dispatcher,
+            eth_send_dispatcher,
+            approval_gate,
+        )
+    }
+
+    /// CAPSULE-PQ test fixture path: [`Self::load_from_dir_with_allowlist`] under an explicit
+    /// key registry (the throwaway keys of `capsule::test_fleet`). Unit tests only: every
+    /// non-test caller loads under the compiled-in keys of [`bundled_key::dual_registry`].
+    #[cfg(test)]
+    pub(crate) fn load_from_dir_with_keys(
+        dir: &Path,
+        allowlist: &FleetAllowlist,
+        registry: &dyn PublicKeyRegistry,
+        eth_call_dispatcher: Option<Arc<dyn EthCallDispatcher>>,
+        eth_send_dispatcher: Option<Arc<dyn EthSendDispatcher>>,
+        approval_gate: Option<Arc<dyn ApprovalGate>>,
+    ) -> Result<Self, AgentError> {
+        Self::load_verified(
+            dir,
+            allowlist,
+            registry,
+            eth_call_dispatcher,
+            eth_send_dispatcher,
+            approval_gate,
+        )
+    }
+
+    fn load_verified(
+        dir: &Path,
+        allowlist: &FleetAllowlist,
+        registry: &dyn PublicKeyRegistry,
+        eth_call_dispatcher: Option<Arc<dyn EthCallDispatcher>>,
+        eth_send_dispatcher: Option<Arc<dyn EthSendDispatcher>>,
+        approval_gate: Option<Arc<dyn ApprovalGate>>,
+    ) -> Result<Self, AgentError> {
         let engine = EngineFactory::build()?;
         // RM-E.2 / AGENT_RUNTIME-002: arm the background epoch ticker so the
         // per-call deadline in `call_raw` is no longer inert.
@@ -158,7 +199,6 @@ impl CapsuleDispatch {
         let mut capsules = HashMap::new();
         let mut unverified = HashSet::new();
         let mut refused = HashMap::new();
-        let registry = bundled_key::dual_registry();
         let entries = std::fs::read_dir(dir)
             .map_err(|e| AgentError::Capsule(format!("read capsule dir {dir:?}: {e}")))?;
         for entry in entries {
@@ -186,7 +226,7 @@ impl CapsuleDispatch {
                 // of the fleet still loads.
                 let verified = std::fs::File::open(&cps_path)
                     .map_err(|e| AgentError::Capsule(format!("open {cps_path:?}: {e}")))
-                    .and_then(|file| Capsule::from_archive_verified(file, &registry));
+                    .and_then(|file| Capsule::from_archive_verified(file, registry));
                 let capsule = match verified {
                     Ok(c) => c,
                     Err(e) => {
