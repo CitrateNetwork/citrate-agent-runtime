@@ -16,6 +16,7 @@ name = "hermesd"
 path = "src/bin/hermesd.rs"
 
 [dependencies]
+citrate-agent-pq-tls = { path = "../../agent-pq-tls" }
 hermes-core = { path = "../core" }
 serenity = { version = "0.12", default-features = false, features = [
     "builder",

@@ -32,6 +32,7 @@ members = [
     "agent-escalation",
     "agent-browser",
     "agent-egress",
+    "agent-pq-tls",
 ]
 default-members = ["agent/cli"]
 resolver = "2"

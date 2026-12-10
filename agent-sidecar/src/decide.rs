@@ -82,6 +82,7 @@ impl HttpDecideTransport {
 impl DecideTransport for HttpDecideTransport {
     fn post_json(&self, body: &serde_json::Value) -> Result<String, String> {
         let http = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5).min(self.timeout))

@@ -125,6 +125,8 @@ fn required(key: &str) -> Result<String, String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // P-TLS: the post-quantum TLS provider, before any client exists (citrate-agent-pq-tls).
+    citrate_agent_pq_tls::install_or_exit("citrate-agent-sidecar");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(agent_sidecar::workers::WORKER_ARG) {
         let kind = args.get(1).map(String::as_str).unwrap_or("");

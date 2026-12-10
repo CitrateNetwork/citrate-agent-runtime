@@ -73,6 +73,7 @@ impl PrometheusHttpSource {
         Self {
             base_url: base_url.into(),
             client: reqwest::Client::builder()
+                .use_rustls_tls()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .expect("reqwest client"),
@@ -140,6 +141,7 @@ impl EthLogsSource {
         Self {
             rpc_url: rpc_url.into(),
             client: reqwest::Client::builder()
+                .use_rustls_tls()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .expect("reqwest client"),

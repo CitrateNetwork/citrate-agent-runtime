@@ -78,6 +78,7 @@ impl HttpProbe for SessionHttpProbe {
         self.allowed(url)?;
         let timeout = timeout.min(HTTP_VERIFIER_MAX_TIMEOUT);
         let client = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(timeout)

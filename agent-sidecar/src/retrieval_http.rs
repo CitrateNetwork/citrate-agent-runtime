@@ -133,6 +133,7 @@ pub fn read_capped<R: std::io::Read>(r: R, cap: usize) -> Result<String, String>
 /// One blocking POST of a JSON body; the response text or a coarse error.
 fn post_json(url: &str, bearer: &str, timeout: Duration, body: &Value) -> Result<String, String> {
     let http = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
         .connect_timeout(Duration::from_secs(3))
         .timeout(timeout)
         .build()

@@ -114,6 +114,7 @@ fn client_for(
     left: Duration,
 ) -> Result<reqwest::blocking::Client, SearchError> {
     let mut b = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .user_agent(USER_AGENT)
