@@ -73,7 +73,29 @@ tool resign --ed-seed-file "$ed_file" --pq-seed-file "$pq_file" capsules
 echo "== verify (runtime loader, compiled-in keys, fleet allowlist)"
 tool verify capsules
 
+echo "== tar pins (agent/core/tests/zstd_frame_compat.rs): new signatures change each archive's tar"
+for c in zstd python3 sha256sum; do
+  command -v "$c" >/dev/null || { echo "refused: $c is needed" >&2; exit 2; }
+done
+pins="$(for f in capsules/*/*.cps; do
+  printf '%s %s %s\n' "$f" "$(zstd -dc "$f" | sha256sum | cut -d' ' -f1)" "$(zstd -dc "$f" | wc -c | tr -d ' ')"
+done)"
+printf '%s\n' "$pins"
+PINS="$pins" python3 - <<'PY'
+import os, re
+p = "agent/core/tests/zstd_frame_compat.rs"
+s = open(p).read()
+for line in os.environ["PINS"].strip().splitlines():
+    path, sha, n = line.split()
+    pat = re.compile(r'(\(\s*"' + re.escape(path) + r'",\s*")[0-9a-f]{64}(",\s*)\d+(,\s*\))')
+    s, k = pat.subn(lambda m: m.group(1) + sha + m.group(2) + n + m.group(3), s)
+    if k != 1:
+        raise SystemExit(f"refused: {path} is pinned {k} times in {p}, expected once")
+open(p, "w").write(s)
+PY
+
 echo "== gate tests (the shipped fleet under the compiled-in keys)"
+cargo test --locked -p citrate-agent-core --test zstd_frame_compat --quiet
 cargo test --locked -p citrate-agent-core --lib -- capsule:: --quiet
 cargo test --locked -p citrate-agent-core --test capsule_pq_sig --quiet
 cargo test --locked -p citrate-agent-cli --quiet -- demo
@@ -86,13 +108,15 @@ changed="$(git status --porcelain --untracked-files=all)"
 printf '%s\n' "$changed"
 expected="$(find capsules -mindepth 2 -maxdepth 2 -name '*.cps' | wc -l | tr -d ' ')"
 count="$(printf '%s\n' "$changed" | grep -c '^ M capsules/[^/]*/[^/]*\.cps$' || true)"
-other="$(printf '%s\n' "$changed" | grep -v '^ M capsules/[^/]*/[^/]*\.cps$' | grep -c . || true)"
+other="$(printf '%s\n' "$changed" | grep -v '^ M capsules/[^/]*/[^/]*\.cps$' \
+  | grep -v '^ M agent/core/tests/zstd_frame_compat\.rs$' | grep -c . || true)"
 if [ "$other" != "0" ]; then
-  echo "refused: files other than capsules/*/*.cps changed" >&2
+  echo "refused: files other than capsules/*/*.cps and the zstd_frame_compat.rs tar pins changed" >&2
   exit 1
 fi
 if [ "$count" != "$expected" ]; then
   echo "refused: $count of $expected archives changed" >&2
   exit 1
 fi
-echo "OK: $count archives re-signed and verified. Commit them (signed, with Signed-off-by)."
+echo "OK: $count archives re-signed and verified, tar pins updated. Commit the archives and"
+echo "agent/core/tests/zstd_frame_compat.rs together (signed, with Signed-off-by)."
