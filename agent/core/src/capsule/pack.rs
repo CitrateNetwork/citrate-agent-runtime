@@ -135,6 +135,23 @@ pub fn pack_dual(
 
 type DualSigner<'a> = &'a dyn Fn(&[u8]) -> Result<DualSignature, AgentError>;
 
+/// CAPSULE-PQ: may a release tool write classical-only archives (`publisher.sig` alone) for a
+/// tier whose pinned ML-DSA-65 key is `pq_pin`? No once a key is pinned: the runtime refuses
+/// such an archive ("pq signature required"), so writing it would ship a fleet that does not
+/// load. `cit-capsule-pack` calls this with `bundled_key::BUNDLED_PUBLISHER_PQ_KEY` and stops;
+/// the dual-signing tool is `cit-capsule-sign pack` (`scripts/repack-capsule-fleet.sh`).
+pub fn classical_only_allowed(pq_pin: Option<&[u8]>) -> Result<(), AgentError> {
+    match pq_pin {
+        None => Ok(()),
+        Some(_) => Err(AgentError::Capsule(
+            "classical-only output refused: the bundled tier pins an ML-DSA-65 publisher key, \
+             so every capsule needs its dual signature too. Sign with `cit-capsule-sign pack` \
+             (scripts/repack-capsule-fleet.sh)"
+                .to_string(),
+        )),
+    }
+}
+
 fn pack_inner(
     source: &CapsuleSource,
     signing_key: &SigningKey,
@@ -327,6 +344,18 @@ tier = "bundled"
             "sha256:".to_string() + &"0".repeat(64),
             "packer must overwrite the placeholder content_hash"
         );
+    }
+
+    /// CAPSULE-PQ: classical-only packing is allowed only while no PQ key is pinned.
+    #[test]
+    fn classical_only_packing_is_refused_once_a_pq_key_is_pinned() {
+        assert!(classical_only_allowed(None).is_ok());
+        let err = classical_only_allowed(Some(&[7u8; 1952][..])).expect_err("refused");
+        assert!(
+            err.to_string().contains("classical-only output refused"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("cit-capsule-sign pack"), "{err}");
     }
 
     /// A wrong publisher key must make the verified load fail (the

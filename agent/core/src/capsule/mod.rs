@@ -26,6 +26,8 @@ pub mod pq_sig;
 pub mod prod_impls;
 pub mod sandbox;
 pub mod tiers;
+#[cfg(test)]
+pub(crate) mod test_fleet;
 pub mod verify;
 pub mod wasm;
 

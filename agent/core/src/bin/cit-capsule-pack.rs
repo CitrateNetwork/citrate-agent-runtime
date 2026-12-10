@@ -13,6 +13,12 @@
 //! key the same way.
 //!
 //! Usage: `cargo run -p citrate-agent-core --bin cit-capsule-pack [-- <capsules_dir>]`
+//!
+//! CAPSULE-PQ: classical only. It refuses to run once `bundled_key::BUNDLED_PUBLISHER_PQ_KEY`
+//! pins an ML-DSA-65 key (the runtime would refuse every archive it writes). The dual-signing
+//! mode (classical `publisher.sig` + Ed25519/ML-DSA-65 `publisher.dual` over the same content
+//! hash) is `cit-capsule-sign pack` in `agent/capsule-sign`, kept in its own crate so signing
+//! never links into the runtime; `scripts/repack-capsule-fleet.sh` drives it.
 
 use citrate_agent_core::capsule::pack::{pack, CapsuleSource};
 use ed25519_dalek::SigningKey;
@@ -81,6 +87,15 @@ fn read_dir_files(dir: &Path, prefix: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn main() {
+    // CAPSULE-PQ: this tool writes the classical `publisher.sig` only. Once the runtime pins
+    // an ML-DSA-65 key for the bundled tier it refuses such archives, so refuse to write them
+    // (before reading any seed); dual signing is `cit-capsule-sign pack`.
+    if let Err(e) = citrate_agent_core::capsule::pack::classical_only_allowed(
+        citrate_agent_core::capsule::bundled_key::BUNDLED_PUBLISHER_PQ_KEY,
+    ) {
+        eprintln!("cit-capsule-pack: {e}");
+        std::process::exit(2);
+    }
     let repo = repo_root();
     let capsules_dir = std::env::args()
         .nth(1)
