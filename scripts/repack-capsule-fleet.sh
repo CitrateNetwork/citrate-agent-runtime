@@ -77,7 +77,9 @@ echo "== gate tests (the shipped fleet under the compiled-in keys)"
 cargo test --locked -p citrate-agent-core --lib -- capsule:: --quiet
 cargo test --locked -p citrate-agent-core --test capsule_pq_sig --quiet
 cargo test --locked -p citrate-agent-cli --quiet -- demo
-cargo test --locked -p agent-sidecar --lib --quiet -- capsule_sandbox_tests outcome_unknown_tests
+# The sidecar's capsule tests load the shipped fleet. (Its outcome_unknown_tests make a
+# directory 0500 and so need a non-root user; CI runs them.)
+cargo test --locked -p agent-sidecar --lib --quiet -- capsule_sandbox_tests
 
 echo "== changed files"
 changed="$(git status --porcelain --untracked-files=all)"
