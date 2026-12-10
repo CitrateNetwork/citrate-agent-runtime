@@ -3,11 +3,15 @@
 //! ```text
 //! cit-capsule-sign keygen <new-seed-file>       # the key ceremony: prints PQ_PUBKEY=<hex>
 //! cit-capsule-sign pack --ed-seed-file <file> --pq-seed-file <file> [--test-keys] [capsules_dir]
+//! cit-capsule-sign resign --ed-seed-file <file> --pq-seed-file <file> [--test-keys] [capsules_dir]
 //! cit-capsule-sign verify [capsules_dir]        # the runtime's own loader, compiled-in keys
 //! ```
 //!
-//! `pack` writes the classical `publisher.sig` AND the Ed25519 + ML-DSA-65 `publisher.dual`
-//! over the same content hash; there is no classical-only mode (`--pq-seed-file` is required).
+//! `pack` (from the loose source files) and `resign` (each existing `.cps`, contents unchanged:
+//! the release step after a key pin) write the classical `publisher.sig` AND the Ed25519 +
+//! ML-DSA-65 `publisher.dual` over the same content hash; there is no classical-only mode
+//! (`--pq-seed-file` is required). Without `--test-keys` every capsule must also pass the
+//! compiled-in fleet allowlist before anything is written.
 //! Both seeds come from FILES named by flag (owner-only, 32 raw bytes or 64 hex characters),
 //! never from argv or the environment; a seed found in `CITRATE_CAPSULE_SIGNING_SEED` stops the
 //! tool. Without `--test-keys` the seeds' public keys must equal the keys compiled into this
@@ -20,13 +24,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use citrate_capsule_sign::{
-    create_pq_seed_file, load_ed_seed_file, load_pq_seed_file, pack_fleet, sha256_hex,
-    verify_fleet, FleetEntry, KeyCheck,
+    create_pq_seed_file, load_ed_seed_file, load_pq_seed_file, pack_fleet, resign_fleet,
+    sha256_hex, verify_fleet, FleetEntry, KeyCheck,
 };
 use ed25519_dalek::SigningKey;
 
-const USAGE: &str = "usage: cit-capsule-sign keygen <new-seed-file> | pack --ed-seed-file <file> \
-                     --pq-seed-file <file> [--test-keys] [capsules_dir] | verify [capsules_dir]";
+const USAGE: &str = "usage: cit-capsule-sign keygen <new-seed-file> | pack|resign --ed-seed-file \
+                     <file> --pq-seed-file <file> [--test-keys] [capsules_dir] | verify \
+                     [capsules_dir]";
 
 /// A seed in the environment is already a leak (it is inherited and readable by every child
 /// and, on Linux, through /proc). The tool reads seeds from files only and refuses to run
@@ -114,7 +119,7 @@ fn run() -> Result<(), String> {
             println!("PQ_PUBKEY={}", hex::encode(pk));
             Ok(())
         }
-        Some("pack") => {
+        Some(cmd @ ("pack" | "resign")) => {
             let a = parse_pack(&args[1..])?;
             let pq_file = a.pq_seed_file.ok_or(
                 "classical-only output refused: --pq-seed-file is required (every capsule gets \
@@ -129,7 +134,11 @@ fn run() -> Result<(), String> {
             } else {
                 KeyCheck::Pinned
             };
-            let entries = pack_fleet(&dir, &ed, &pq, &pq_pk, check)?;
+            let entries = if cmd == "resign" {
+                resign_fleet(&dir, &ed, &pq, &pq_pk, check)?
+            } else {
+                pack_fleet(&dir, &ed, &pq, &pq_pk, check)?
+            };
             print_entries(&entries);
             let ed_pk = SigningKey::from_bytes(&ed).verifying_key().to_bytes();
             println!("ed25519-pub-sha256:{}", sha256_hex(&ed_pk));

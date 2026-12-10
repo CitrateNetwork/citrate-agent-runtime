@@ -15,6 +15,10 @@
 //!   compiled into this build (`bundled_key::dual_registry`) and refuses seeds whose public
 //!   keys differ from the pins; [`KeyCheck::Test`] verifies under the seeds' own keys
 //!   (throwaway keys in tests and rehearsals).
+//! - [`resign_fleet`]: the release step after a key pin. Re-signs each existing `.cps` with
+//!   both signatures from its own contents, unchanged (content hashes and the allowlist do not
+//!   move), under the same checks as [`pack_fleet`]. Packing from loose files is for new
+//!   builds; the loose files may lag the shipped archives.
 //! - [`verify_fleet`]: loads a fleet directory through the runtime's own production loader
 //!   (`CapsuleDispatch::load_from_dir`: content hash, both signatures under the compiled-in
 //!   keys, WIT cross-check, fleet allowlist) and refuses unless every capsule is runnable.
@@ -27,12 +31,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use citrate_agent_core::capsule::allowlist::FleetAllowlist;
+use citrate_agent_core::capsule::archive::{self, ArchiveContents};
 use citrate_agent_core::capsule::bundled_key;
 use citrate_agent_core::capsule::dispatch::CapsuleDispatch;
 use citrate_agent_core::capsule::pack::{pack_dual, CapsuleSource};
 use citrate_agent_core::capsule::pq_sig::{DualKeyRegistry, CAPSULE_DUAL_SIG_FILE};
 use citrate_agent_core::capsule::tiers::{PublicKeyRegistry, StaticKeyRegistry};
-use citrate_agent_core::capsule::{archive, Capsule};
+use citrate_agent_core::capsule::Capsule;
 use citrate_agent_core::error::AgentError;
 use citrate_pqc::sig::{sign_dual, PqSigAlg, PqSigningKey};
 use ed25519_dalek::SigningKey;
@@ -177,15 +182,52 @@ pub struct FleetEntry {
     pub cps_sha256: String,
 }
 
+/// Where a signing run takes each capsule's contents from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// The loose source files of `<dir>/` (a new build).
+    LooseFiles,
+    /// The existing `<dir>/<name>.cps`, unchanged (a re-sign: content hashes do not move).
+    Archive,
+}
+
 /// Pack every capsule directory under `capsules_dir` (one with `manifest.toml` and
-/// `capsule.wasm`) into `<dir>/<name>.cps` with both signatures, verified per `check` before
-/// any archive is written.
+/// `capsule.wasm`) from its loose source files into `<dir>/<name>.cps` with both signatures,
+/// verified per `check` before any archive is written. With [`KeyCheck::Pinned`] every
+/// capsule must also be admitted by the compiled-in fleet allowlist (a content change needs
+/// its allowlist update in the same build).
 pub fn pack_fleet(
     capsules_dir: &Path,
     ed_seed: &[u8; 32],
     pq: &PqSigningKey,
     pq_pk: &[u8],
     check: KeyCheck,
+) -> Result<Vec<FleetEntry>, String> {
+    sign_fleet(capsules_dir, ed_seed, pq, pq_pk, check, Input::LooseFiles)
+}
+
+/// Re-sign every `<dir>/<name>.cps` under `capsules_dir` in place with both signatures. Each
+/// archive's own contents (manifest, WIT, WASM, procedure, gherkin, specs) are packed again
+/// unchanged and its old signatures are dropped, so content hashes and the fleet allowlist do
+/// not move. Refuses an archive whose contents do not match its declared content hash, and a
+/// re-pack whose content hash differs. This is the release step after a key pin.
+pub fn resign_fleet(
+    capsules_dir: &Path,
+    ed_seed: &[u8; 32],
+    pq: &PqSigningKey,
+    pq_pk: &[u8],
+    check: KeyCheck,
+) -> Result<Vec<FleetEntry>, String> {
+    sign_fleet(capsules_dir, ed_seed, pq, pq_pk, check, Input::Archive)
+}
+
+fn sign_fleet(
+    capsules_dir: &Path,
+    ed_seed: &[u8; 32],
+    pq: &PqSigningKey,
+    pq_pk: &[u8],
+    check: KeyCheck,
+    input: Input,
 ) -> Result<Vec<FleetEntry>, String> {
     let ed_pk = SigningKey::from_bytes(ed_seed).verifying_key().to_bytes();
     let registry = match check {
@@ -202,7 +244,18 @@ pub fn pack_fleet(
             managed_pq: None,
         },
     };
-    pack_fleet_under(capsules_dir, ed_seed, pq, &registry)
+    let allowlist = match check {
+        KeyCheck::Pinned => Some(FleetAllowlist::bundled()),
+        KeyCheck::Test => None,
+    };
+    sign_fleet_under(
+        capsules_dir,
+        ed_seed,
+        pq,
+        &registry,
+        allowlist.as_ref(),
+        input,
+    )
 }
 
 /// [`pack_fleet`] verifying under `ed_seed`'s key and `pq_pk` (the key to be pinned); returns
@@ -282,11 +335,26 @@ fn capsule_dirs(capsules_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(dirs)
 }
 
-fn pack_fleet_under(
+/// The pack inputs of an archive's contents, unchanged.
+fn source_of(contents: &ArchiveContents) -> Result<CapsuleSource, String> {
+    Ok(CapsuleSource {
+        manifest_toml: String::from_utf8(contents.manifest.clone())
+            .map_err(|_| "manifest.toml is not UTF-8".to_string())?,
+        wit: contents.wit.clone(),
+        wasm: contents.wasm.clone(),
+        procedure: contents.procedure.clone(),
+        gherkin: contents.gherkin.clone(),
+        specs: contents.specs.clone(),
+    })
+}
+
+fn sign_fleet_under(
     capsules_dir: &Path,
     ed_seed: &[u8; 32],
     pq: &PqSigningKey,
     registry: &dyn PublicKeyRegistry,
+    allowlist: Option<&FleetAllowlist>,
+    input: Input,
 ) -> Result<Vec<FleetEntry>, String> {
     let ed = SigningKey::from_bytes(ed_seed);
     let signer = |msg: &[u8]| {
@@ -295,10 +363,42 @@ fn pack_fleet_under(
     };
     let mut staged = Vec::new();
     for (name, dir) in capsule_dirs(capsules_dir)? {
-        let source = CapsuleSource::from_dir(&dir).map_err(|e| format!("{name}: {e}"))?;
+        let (source, keep_hash) = match input {
+            Input::LooseFiles => (
+                CapsuleSource::from_dir(&dir).map_err(|e| format!("{name}: {e}"))?,
+                None,
+            ),
+            Input::Archive => {
+                let bytes = std::fs::read(dir.join(format!("{name}.cps")))
+                    .map_err(|e| format!("read {name}.cps: {}", e.kind()))?;
+                // Content hash checked against the manifest (signatures are about to be
+                // replaced, so they are not checked here; the result is verified below).
+                let old = Capsule::from_archive(&bytes[..]).map_err(|e| {
+                    format!("{name}.cps does not check out, so it is not re-signed: {e}")
+                })?;
+                let source = source_of(&old.archive).map_err(|e| format!("{name}: {e}"))?;
+                (source, Some(old.manifest.capsule.content_hash))
+            }
+        };
         let cps = pack_dual(&source, &ed, &signer).map_err(|e| format!("pack {name}: {e}"))?;
         let capsule = Capsule::from_archive_verified(&cps[..], registry)
             .map_err(|e| format!("{name} does not verify under the keys to be pinned: {e}"))?;
+        if let Some(kept) = keep_hash {
+            if capsule.manifest.capsule.content_hash != kept {
+                return Err(format!(
+                    "{name}: re-signing changed the content hash ({kept} -> {})",
+                    capsule.manifest.capsule.content_hash
+                ));
+            }
+        }
+        if let Some(list) = allowlist {
+            list.check(&capsule.manifest).map_err(|reason| {
+                format!(
+                    "{name}: {reason} (a content change needs its allowlist update; to re-sign \
+                     the shipped archives use `resign`)"
+                )
+            })?;
+        }
         let entry = FleetEntry {
             name: name.clone(),
             content_hash: capsule.manifest.capsule.content_hash.clone(),

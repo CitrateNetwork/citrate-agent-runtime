@@ -3,6 +3,10 @@
 # bundled publisher's Ed25519 seed AND the capsule ML-DSA-65 seed, then verify every archive
 # with the runtime's own loader under the keys compiled into this checkout.
 #
+# Re-sign, not re-build: each archive's own contents are packed again unchanged (`resign`), so
+# content hashes and the fleet allowlist do not move. The loose files beside the archives may
+# lag them (procedure.md and echo-chain/manifest.toml do today) and are not used.
+#
 # usage: scripts/repack-capsule-fleet.sh --ed-seed-file <file> --pq-seed-file <file>
 #
 # - Run it on a build host, from a clean checkout of the branch that pins
@@ -63,8 +67,8 @@ tool() {
   cargo run --locked --release --quiet -p citrate-capsule-sign --bin cit-capsule-sign -- "$@"
 }
 
-echo "== pack (dual: Ed25519 publisher.sig + Ed25519/ML-DSA-65 publisher.dual)"
-tool pack --ed-seed-file "$ed_file" --pq-seed-file "$pq_file" capsules
+echo "== resign (dual: Ed25519 publisher.sig + Ed25519/ML-DSA-65 publisher.dual, contents unchanged)"
+tool resign --ed-seed-file "$ed_file" --pq-seed-file "$pq_file" capsules
 
 echo "== verify (runtime loader, compiled-in keys, fleet allowlist)"
 tool verify capsules
@@ -73,6 +77,7 @@ echo "== gate tests (the shipped fleet under the compiled-in keys)"
 cargo test --locked -p citrate-agent-core --lib -- capsule:: --quiet
 cargo test --locked -p citrate-agent-core --test capsule_pq_sig --quiet
 cargo test --locked -p citrate-agent-cli --quiet -- demo
+cargo test --locked -p agent-sidecar --lib --quiet -- capsule_sandbox_tests outcome_unknown_tests
 
 echo "== changed files"
 changed="$(git status --porcelain --untracked-files=all)"
