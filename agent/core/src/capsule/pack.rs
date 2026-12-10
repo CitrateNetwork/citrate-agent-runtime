@@ -53,6 +53,59 @@ pub struct CapsuleSource {
     pub specs: BTreeMap<String, Vec<u8>>,
 }
 
+impl CapsuleSource {
+    /// The source files of one in-tree capsule directory, laid out as `capsules/<name>/`:
+    /// `manifest.toml` and `capsule.wasm` (required), `wit/world.wit`, `procedure.md`,
+    /// `gherkin/*` and `specs/*` (optional). The layout `cit-capsule-pack` reads.
+    pub fn from_dir(dir: &std::path::Path) -> Result<Self, AgentError> {
+        let read = |rel: &str| {
+            std::fs::read(dir.join(rel))
+                .map_err(|e| AgentError::Capsule(format!("read {rel}: {}", e.kind())))
+        };
+        // Optional files: absent is fine, but any other read error stops (a signing tool must
+        // never sign a capsule with a file silently dropped).
+        let optional = |rel: &str| match std::fs::read(dir.join(rel)) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(AgentError::Capsule(format!("read {rel}: {}", e.kind()))),
+        };
+        let manifest_toml = String::from_utf8(read("manifest.toml")?)
+            .map_err(|_| AgentError::Capsule("manifest.toml is not UTF-8".to_string()))?;
+        let files = |sub: &str| -> Result<BTreeMap<String, Vec<u8>>, AgentError> {
+            let mut out = BTreeMap::new();
+            let entries = match std::fs::read_dir(dir.join(sub)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+                Err(e) => return Err(AgentError::Capsule(format!("read {sub}: {}", e.kind()))),
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| AgentError::Capsule(format!("read {sub}: {}", e.kind())))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = format!("{sub}/{name}");
+                let ty = entry
+                    .file_type()
+                    .map_err(|e| AgentError::Capsule(format!("read {rel}: {}", e.kind())))?;
+                if !ty.is_file() {
+                    return Err(AgentError::Capsule(format!(
+                        "read {rel}: expected a regular file"
+                    )));
+                }
+                out.insert(rel.clone(), read(&rel)?);
+            }
+            Ok(out)
+        };
+        Ok(CapsuleSource {
+            manifest_toml,
+            wit: optional("wit/world.wit")?,
+            wasm: read("capsule.wasm")?,
+            procedure: optional("procedure.md")?,
+            gherkin: files("gherkin")?,
+            specs: files("specs")?,
+        })
+    }
+}
+
 /// Pack a capsule into a signed `.cps` archive.
 ///
 /// 1. Compute the canonical content_hash over the body (wit / wasm /
