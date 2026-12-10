@@ -329,6 +329,18 @@ tier = "bundled"
         );
     }
 
+    /// CAPSULE-PQ: classical-only packing is allowed only while no PQ key is pinned.
+    #[test]
+    fn classical_only_packing_is_refused_once_a_pq_key_is_pinned() {
+        assert!(classical_only_allowed(None).is_ok());
+        let err = classical_only_allowed(Some(&[7u8; 1952][..])).expect_err("refused");
+        assert!(
+            err.to_string().contains("classical-only output refused"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("cit-capsule-sign pack"), "{err}");
+    }
+
     /// A wrong publisher key must make the verified load fail (the
     /// signature is bound to the real publisher).
     #[test]

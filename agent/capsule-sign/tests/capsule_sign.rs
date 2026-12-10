@@ -268,3 +268,299 @@ fn fleet_does_not_write_any_capsule_if_a_later_one_is_incomplete() {
         );
     }
 }
+
+// ── CAPSULE-PQ: the dual-signing mode behind the fleet re-pack (throwaway keys only) ──
+
+use std::process::{Command, Output};
+
+use citrate_capsule_sign::{load_ed_seed_file, pack_fleet, sha256_hex, KeyCheck};
+
+/// Write `bytes` to a new owner-only file.
+#[cfg(unix)]
+fn secret_file(p: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(p, bytes).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Run the tool with no seed in its environment.
+fn tool(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cit-capsule-sign"))
+        .args(args)
+        .env_remove("CITRATE_CAPSULE_SIGNING_SEED")
+        .env_remove("CITRATE_CAPSULE_PQ_SEED_FILE")
+        .output()
+        .unwrap()
+}
+
+fn no_cps(caps: &Path, names: &[&str]) {
+    for n in names {
+        assert!(
+            !caps.join(n).join(format!("{n}.cps")).exists(),
+            "{n}.cps must not be written"
+        );
+    }
+}
+
+struct Throwaway {
+    _dir: tempfile::TempDir,
+    caps: std::path::PathBuf,
+    ed_file: std::path::PathBuf,
+    pq_file: std::path::PathBuf,
+    pq_seed_hex: String,
+    pq_pk: Vec<u8>,
+}
+
+/// A two-capsule fleet, the Ed25519 seed as hex (the 1Password field's form, with the trailing
+/// newline `op read` prints) and a fresh ML-DSA-65 seed, raw.
+#[cfg(unix)]
+fn throwaway() -> Throwaway {
+    let t = tempfile::tempdir().unwrap();
+    let caps = t.path().join("capsules");
+    fleet(&caps, &["alpha", "beta"]);
+    let ed_file = t.path().join("ed.seed");
+    secret_file(&ed_file, format!("{}\n", hex::encode(ED_SEED)).as_bytes());
+    let pq_file = t.path().join("pq.seed");
+    let pq_pk = create_pq_seed_file(&pq_file).unwrap();
+    let pq_seed_hex = hex::encode(std::fs::read(&pq_file).unwrap());
+    Throwaway {
+        _dir: t,
+        caps,
+        ed_file,
+        pq_file,
+        pq_seed_hex,
+        pq_pk,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn seed_files_may_hold_the_seed_as_hex_the_way_the_vault_field_does() {
+    let t = tempfile::tempdir().unwrap();
+    let raw = t.path().join("raw.seed");
+    let pk = create_pq_seed_file(&raw).unwrap();
+    let seed_hex = hex::encode(std::fs::read(&raw).unwrap());
+    for (name, body) in [
+        ("hex", seed_hex.clone()),
+        ("hex-newline", format!("{seed_hex}\n")),
+        ("upper", seed_hex.to_uppercase()),
+    ] {
+        let p = t.path().join(name);
+        secret_file(&p, body.as_bytes());
+        let (_, again) = load_pq_seed_file(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(again, pk, "{name}: the same key as the raw seed");
+    }
+    for (name, body) in [
+        ("short-hex", seed_hex[..62].to_string()),
+        ("not-hex", "zz".repeat(32)),
+        ("two-newlines", format!("{seed_hex}\n\n")),
+        ("crlf", format!("{seed_hex}\r\n")),
+        ("leading-space", format!(" {seed_hex}")),
+        ("zero-hex", "00".repeat(32)),
+    ] {
+        let p = t.path().join(name);
+        secret_file(&p, body.as_bytes());
+        assert!(load_pq_seed_file(&p).is_err(), "{name} refused");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_ed25519_seed_file_follows_the_same_rules() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("ed.seed");
+    secret_file(&p, &ED_SEED);
+    assert_eq!(*load_ed_seed_file(&p).unwrap(), ED_SEED);
+    let h = t.path().join("ed.hex");
+    secret_file(&h, format!("{}\n", hex::encode(ED_SEED)).as_bytes());
+    assert_eq!(*load_ed_seed_file(&h).unwrap(), ED_SEED);
+    std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load_ed_seed_file(&h).is_err(), "world-readable");
+    let z = t.path().join("zero");
+    secret_file(&z, &[0u8; 32]);
+    assert!(load_ed_seed_file(&z).is_err(), "all-zero");
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&p, &link).unwrap();
+    assert!(load_ed_seed_file(&link).is_err(), "symlink");
+}
+
+/// The dual mode end to end through the binary: both seeds from files, every archive
+/// verifies with both keys pinned, and the output is names, content hashes and digests only.
+#[cfg(unix)]
+#[test]
+fn pack_dual_signs_from_seed_files_and_prints_only_names_and_digests() {
+    let k = throwaway();
+    let out = tool(&[
+        "pack",
+        "--ed-seed-file",
+        k.ed_file.to_str().unwrap(),
+        "--pq-seed-file",
+        k.pq_file.to_str().unwrap(),
+        "--test-keys",
+        k.caps.to_str().unwrap(),
+    ]);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    for n in ["alpha", "beta"] {
+        let cps = std::fs::read(k.caps.join(n).join(format!("{n}.cps"))).unwrap();
+        let capsule = Capsule::from_archive_verified(&cps[..], &registry(Some(k.pq_pk.clone())))
+            .expect("both signatures verify with both keys pinned");
+        let line = format!(
+            "capsule {n} {} cps-sha256:{}",
+            capsule.manifest.capsule.content_hash,
+            sha256_hex(&cps)
+        );
+        assert!(stdout.lines().any(|l| l == line), "{line} in {stdout}");
+    }
+    let ed_pk = SigningKey::from_bytes(&ED_SEED).verifying_key().to_bytes();
+    assert!(stdout.contains(&format!("ed25519-pub-sha256:{}", sha256_hex(&ed_pk))));
+    assert!(stdout.contains(&format!("ml-dsa-65-pub-sha256:{}", sha256_hex(&k.pq_pk))));
+    for l in stdout.lines() {
+        assert!(
+            l.starts_with("capsule ")
+                || l.starts_with("ed25519-pub-sha256:")
+                || l.starts_with("ml-dsa-65-pub-sha256:")
+                || l == "keys:test",
+            "unexpected output line {l:?}"
+        );
+    }
+    for secret in [
+        hex::encode(ED_SEED),
+        k.pq_seed_hex.clone(),
+        hex::encode(&k.pq_pk),
+    ] {
+        let lower = secret.to_lowercase();
+        assert!(
+            !stdout.to_lowercase().contains(&lower),
+            "key material on stdout"
+        );
+        assert!(
+            !stderr.to_lowercase().contains(&lower),
+            "key material on stderr"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_refuses_classical_only_output() {
+    let k = throwaway();
+    let out = tool(&[
+        "pack",
+        "--ed-seed-file",
+        k.ed_file.to_str().unwrap(),
+        "--test-keys",
+        k.caps.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("classical-only output refused"));
+    no_cps(&k.caps, &["alpha", "beta"]);
+}
+
+/// Seeds never come from argv or the environment: a seed flag is unknown, a seed in
+/// CITRATE_CAPSULE_SIGNING_SEED stops the tool, and the old PQ seed-path variable is not read.
+#[cfg(unix)]
+#[test]
+fn pack_reads_seeds_from_files_only_never_argv_or_env() {
+    let k = throwaway();
+    let ed = k.ed_file.to_str().unwrap();
+    let pq = k.pq_file.to_str().unwrap();
+    let caps = k.caps.to_str().unwrap();
+
+    let argv = tool(&[
+        "pack",
+        "--ed-seed-file",
+        ed,
+        "--pq-seed",
+        &k.pq_seed_hex,
+        "--test-keys",
+        caps,
+    ]);
+    assert_eq!(argv.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&argv.stderr).contains("unknown option --pq-seed"));
+    assert!(
+        !String::from_utf8_lossy(&argv.stderr).contains(&k.pq_seed_hex),
+        "a refused argv seed is not echoed"
+    );
+
+    let env_seed = Command::new(env!("CARGO_BIN_EXE_cit-capsule-sign"))
+        .args([
+            "pack",
+            "--ed-seed-file",
+            ed,
+            "--pq-seed-file",
+            pq,
+            "--test-keys",
+            caps,
+        ])
+        .env("CITRATE_CAPSULE_SIGNING_SEED", hex::encode(ED_SEED))
+        .output()
+        .unwrap();
+    assert_eq!(env_seed.status.code(), Some(2));
+    let msg = String::from_utf8_lossy(&env_seed.stderr);
+    assert!(msg.contains("CITRATE_CAPSULE_SIGNING_SEED is set"), "{msg}");
+    assert!(
+        !msg.contains(&hex::encode(ED_SEED)),
+        "the env seed is not echoed"
+    );
+
+    let env_path = Command::new(env!("CARGO_BIN_EXE_cit-capsule-sign"))
+        .args(["pack", "--ed-seed-file", ed, "--test-keys", caps])
+        .env_remove("CITRATE_CAPSULE_SIGNING_SEED")
+        .env("CITRATE_CAPSULE_PQ_SEED_FILE", pq)
+        .output()
+        .unwrap();
+    assert_eq!(
+        env_path.status.code(),
+        Some(2),
+        "the PQ seed path is a flag, not env"
+    );
+    no_cps(&k.caps, &["alpha", "beta"]);
+}
+
+/// Without --test-keys the seeds must be the compiled-in keys' seeds: throwaway seeds are
+/// refused before anything is written (no PQ key pinned in this build, or a different one).
+#[cfg(unix)]
+#[test]
+fn pack_without_test_keys_requires_the_compiled_in_keys() {
+    let k = throwaway();
+    let out = tool(&[
+        "pack",
+        "--ed-seed-file",
+        k.ed_file.to_str().unwrap(),
+        "--pq-seed-file",
+        k.pq_file.to_str().unwrap(),
+        k.caps.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pinned"));
+    no_cps(&k.caps, &["alpha", "beta"]);
+
+    let (pq, pq_pk) = load_pq_seed_file(&k.pq_file).unwrap();
+    let ed = load_ed_seed_file(&k.ed_file).unwrap();
+    assert!(pack_fleet(&k.caps, &ed, &pq, &pq_pk, KeyCheck::Pinned).is_err());
+    no_cps(&k.caps, &["alpha", "beta"]);
+}
+
+/// `verify` is the runtime's own loader under the compiled-in keys: a fleet signed with
+/// throwaway keys never passes it.
+#[cfg(unix)]
+#[test]
+fn verify_refuses_a_fleet_not_signed_for_the_compiled_in_keys() {
+    let k = throwaway();
+    let packed = tool(&[
+        "pack",
+        "--ed-seed-file",
+        k.ed_file.to_str().unwrap(),
+        "--pq-seed-file",
+        k.pq_file.to_str().unwrap(),
+        "--test-keys",
+        k.caps.to_str().unwrap(),
+    ]);
+    assert!(packed.status.success());
+    let out = tool(&["verify", k.caps.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "no capsule line for a refused fleet");
+}
