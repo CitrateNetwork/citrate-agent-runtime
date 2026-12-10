@@ -6,6 +6,7 @@
 members = [
     "agent/cli",
     "agent/core",
+    "agent/capsule-sign",
     "agent-cron",
     "agent-code",
     "agent-legacy",
