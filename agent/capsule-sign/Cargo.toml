@@ -26,3 +26,6 @@ sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
+# CAPSULE-PQ: hand-built (tampered) archives in the resign tests; same versions as agent/core.
+tar = "0.4"
+zstd = "0.14.3"

@@ -564,3 +564,143 @@ fn verify_refuses_a_fleet_not_signed_for_the_compiled_in_keys() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "no capsule line for a refused fleet");
 }
+
+// ── CAPSULE-PQ: re-sign the shipped archives, contents unchanged (rehearsal finding) ──
+//
+// The rehearsal showed that packing the in-tree fleet from its loose files changes 5 of 9
+// content hashes (the loose procedure.md and one manifest moved on after the archives were
+// built), so the allowlist refuses them. A key-pin release re-signs the archives as they are.
+
+use citrate_capsule_sign::resign_fleet;
+
+/// The fleet as classical-only archives (the state of the in-tree fleet before the pin),
+/// with the loose procedure.md edited afterwards.
+#[cfg(unix)]
+fn classical_fleet_with_drifted_loose_files(k: &Throwaway) -> Vec<(String, String, Vec<u8>)> {
+    let mut before = Vec::new();
+    for n in ["alpha", "beta"] {
+        let dir = k.caps.join(n);
+        let src = CapsuleSource::from_dir(&dir).unwrap();
+        let cps = pack(&src, &SigningKey::from_bytes(&ED_SEED)).unwrap();
+        std::fs::write(dir.join(format!("{n}.cps")), &cps).unwrap();
+        let hash = Capsule::from_archive(&cps[..])
+            .unwrap()
+            .manifest
+            .capsule
+            .content_hash;
+        std::fs::write(dir.join("procedure.md"), "# edited after the release").unwrap();
+        before.push((n.to_string(), hash, cps));
+    }
+    before
+}
+
+#[cfg(unix)]
+#[test]
+fn resign_keeps_each_archives_contents_and_replaces_only_the_signatures() {
+    let k = throwaway();
+    let before = classical_fleet_with_drifted_loose_files(&k);
+    let out = tool(&[
+        "resign",
+        "--ed-seed-file",
+        k.ed_file.to_str().unwrap(),
+        "--pq-seed-file",
+        k.pq_file.to_str().unwrap(),
+        "--test-keys",
+        k.caps.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for (n, hash, old) in &before {
+        let cps = std::fs::read(k.caps.join(n).join(format!("{n}.cps"))).unwrap();
+        let capsule = Capsule::from_archive_verified(&cps[..], &registry(Some(k.pq_pk.clone())))
+            .expect("both signatures verify with both keys pinned");
+        assert_eq!(
+            &capsule.manifest.capsule.content_hash, hash,
+            "{n}: hash kept"
+        );
+        let old = citrate_agent_core::capsule::archive::read_archive(&old[..]).unwrap();
+        assert_eq!(
+            capsule.archive.procedure, old.procedure,
+            "{n}: archive body, not loose files"
+        );
+        assert_eq!(
+            capsule.archive.manifest, old.manifest,
+            "{n}: manifest unchanged"
+        );
+        assert!(stdout.contains(&format!(
+            "capsule {n} {hash} cps-sha256:{}",
+            sha256_hex(&cps)
+        )));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resign_refuses_an_archive_that_does_not_check_out_and_writes_nothing() {
+    let k = throwaway();
+    let before = classical_fleet_with_drifted_loose_files(&k);
+    // beta.cps keeps its manifest (and so its declared content hash) but its body changes.
+    let mut lying = citrate_agent_core::capsule::archive::read_archive(&before[1].2[..]).unwrap();
+    lying.wasm.push(0);
+    std::fs::write(k.caps.join("beta").join("beta.cps"), tamper_tar(&lying)).unwrap();
+    let (pq, pq_pk) = load_pq_seed_file(&k.pq_file).unwrap();
+    let ed = load_ed_seed_file(&k.ed_file).unwrap();
+    let err = resign_fleet(&k.caps, &ed, &pq, &pq_pk, KeyCheck::Test).expect_err("refused");
+    assert!(err.contains("beta.cps does not check out"), "{err}");
+    let alpha = std::fs::read(k.caps.join("alpha").join("alpha.cps")).unwrap();
+    assert_eq!(
+        alpha, before[0].2,
+        "nothing is written when any archive is refused"
+    );
+}
+
+/// Tar + zstd `contents` exactly as given (no re-hash, no re-sign).
+fn tamper_tar(c: &citrate_agent_core::capsule::archive::ArchiveContents) -> Vec<u8> {
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("manifest.toml".into(), c.manifest.clone()),
+        ("capsule.wit".into(), c.wit.clone()),
+        ("capsule.wasm".into(), c.wasm.clone()),
+        ("procedure.md".into(), c.procedure.clone()),
+    ];
+    for (p, b) in c.gherkin.iter().chain(c.specs.iter()) {
+        entries.push((p.clone(), b.clone()));
+    }
+    for (name, b) in &c.signatures {
+        entries.push((format!("SIGNATURES/{name}"), b.clone()));
+    }
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        for (path, bytes) in &entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, bytes.as_slice())
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    zstd::encode_all(&tar_buf[..], 3).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn resign_refuses_classical_only_output_too() {
+    let k = throwaway();
+    classical_fleet_with_drifted_loose_files(&k);
+    let out = tool(&[
+        "resign",
+        "--ed-seed-file",
+        k.ed_file.to_str().unwrap(),
+        "--test-keys",
+        k.caps.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("classical-only output refused"));
+}
