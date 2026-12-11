@@ -151,48 +151,48 @@ fn committed_capsules_decode_to_their_pinned_tars() {
     const PINS: &[(&str, &str, usize)] = &[
         (
             "capsules/anchor-session/anchor-session.cps",
-            "6d1409bfc361bd428014fc4b2d1822e7a763f96773e4510a3ed763d278524ed7",
-            36864,
+            "7e717ee31d48965da1fbb917d55c7b05581193351e74027b6ff65454f014497b",
+            40960,
         ),
         (
             "capsules/echo-chain/echo-chain.cps",
-            "550c7fa42e317f968631590a7545b877d83b6755ade7f6174c1907fdf69d5479",
-            21504,
+            "0705ccc517cb6bdf843f934bfc65bee0c1540e24525da3d7b701d8debf11ec6e",
+            25600,
         ),
         (
             "capsules/hello/hello.cps",
-            "c2b45a7574bbdbc8607f76be10da02260431417bea3c9706548814e494850c62",
-            23552,
+            "331edfdb9e7e39c3d9945b30214fbfab9ba3bc7d2de0f7b637d8948163fc8934",
+            27648,
         ),
         (
             "capsules/list-compliance-posture/list-compliance-posture.cps",
-            "e1e233c3d859425bc0cc3ad1802284b86395d22baa6bcd67422471876884881b",
-            41472,
+            "2b32da7a946c4c821f29fc6b1d2e664bd18ff518666872ccb59dd78333922486",
+            45568,
         ),
         (
             "capsules/provision-user/provision-user.cps",
-            "5fc6cfdd4ce146378026123c24860f2350b90f5d4982e6342b24ac37c9efa036",
-            38400,
-        ),
-        (
-            "capsules/query-decisions-by-tenant/query-decisions-by-tenant.cps",
-            "ef629a591d57359447d6d8b0db02ac830224196ae343ba3671e265646a6729a5",
+            "5c7d798cc8856b785ad102b48d92183118ae71f462b24554fdc8d7f6db1a3b0b",
             42496,
         ),
         (
+            "capsules/query-decisions-by-tenant/query-decisions-by-tenant.cps",
+            "7a8b0fb9d65644dce87720ce2fc24c2d6526d817ca70851d2c3bcf5f24235d82",
+            46592,
+        ),
+        (
             "capsules/query-supplier-status/query-supplier-status.cps",
-            "bff72efca126afc656913af78f3ee5f15045b5d214abf33a404dfa0bc3e90906",
-            36864,
+            "4e3288f4cd2117439c3a5e35b9060b019b0908e35a35e2ef47af24fd140e8e9d",
+            40960,
         ),
         (
             "capsules/revoke-role/revoke-role.cps",
-            "dd5751c63396679f8d1bf1d26801515a9e2ab03008291506998c8cf9361fab3e",
-            36352,
+            "a8739856511a910dfc10f156920994511a0285513ea85eff94bca8a303dbaf91",
+            40448,
         ),
         (
             "capsules/verify-provenance-chain/verify-provenance-chain.cps",
-            "2e5224ce008116630fea23e409f692379c988ed2727029f9b866493685f43211",
-            38400,
+            "d994ebf85c53490f1ce8d9fec2327c24d96c3af7c5266961f741c6751b88a024",
+            42496,
         ),
         (
             "test-fixtures/capsules/eth-sender-test/eth-sender-test.cps",
