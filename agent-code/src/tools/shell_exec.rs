@@ -285,6 +285,7 @@ impl AgentTool for ShellExec {
         // when `scratch_home` drops.
         let scratch_home = ScratchHome::create("citrate-shell-home-")?;
         let mut cmd = tokio::process::Command::new(&binary);
+        cmd.kill_on_drop(true);
         cmd.args(&args)
             .current_dir(&ctx.workspace_dir)
             .env_clear()
@@ -293,11 +294,26 @@ impl AgentTool for ShellExec {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null");
 
-        let result = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            cmd.output(),
-        )
-        .await;
+        // Its own process group, so a timeout stops what it started too (#149 review).
+        super::process_group::own_group(&mut cmd);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let result = match cmd.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                let r = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    child.wait_with_output(),
+                )
+                .await;
+                if r.is_err() {
+                    super::process_group::kill_group(pid);
+                }
+                r
+            }
+            Err(e) => Ok(Err(e)),
+        };
 
         drop(scratch_home);
 
