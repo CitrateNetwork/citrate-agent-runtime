@@ -5,8 +5,10 @@ The coding tools in `agent-code/src/tools/` write files at paths a model
 chooses. Those writes must go through `safe_write.rs`, which opens every
 component with `openat` + `O_NOFOLLOW` from the workspace root and refuses
 multiply-linked files. A path-based write (`fs::write`, `File::create`,
-`OpenOptions::new`, `create_dir_all`, `fs::copy`, `fs::rename`,
+`File::options`, `OpenOptions::new`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`,
+`remove_dir_all`, `set_permissions`, `fs::copy`, `fs::rename`,
 `symlink`, `hard_link`) anywhere else in that directory is flagged.
+Direct aliases of filesystem mutation functions are flagged at import.
 
 Exceptions are explicit and local: the flagged line, or the line directly
 above it, must carry `// write-path-ok: <reason>` with a non-empty reason.
@@ -33,8 +35,11 @@ TOOLS_DIR = os.path.join("agent-code", "src", "tools")
 EXEMPT_FILE = "safe_write.rs"
 SCRATCH_FILE = "scratch_home.rs"
 PATTERN = re.compile(
-    r"\b(?:fs::write|File::create(?:_new)?|OpenOptions::new|create_dir_all|"
+    r"\b(?:fs::write|File::create(?:_new)?|File::options|OpenOptions::new|"
+    r"create_dir(?:_all)?|remove_file|remove_dir(?:_all)?|set_permissions|"
     r"fs::copy|fs::rename|symlink|hard_link)\s*\("
+    r"|\buse\s+(?:std::)?fs::(?:write|copy|rename|create_dir(?:_all)?|"
+    r"remove_file|remove_dir(?:_all)?|set_permissions)\s+as\s+[A-Za-z_]\w*"
 )
 MARKER = re.compile(r"//\s*write-path-ok:\s*\S")
 SCRATCH_PATTERN = re.compile(r"\b(?:temp_dir|process::id)\s*\(")
@@ -196,6 +201,18 @@ def self_test():
     assert scan_scratch(ok_scratch) == [], "scratch marker exempts"
     good_scratch = "let home = ScratchHome::create(\"citrate-gitops-home-\")?;\n"
     assert scan_scratch(good_scratch) == [], "the scratch_home helper is not flagged"
+    new_write_forms = [
+        "std::fs::File::options().write(true).open(p)?;",
+        "std::fs::create_dir(p)?;",
+        "std::fs::remove_file(p)?;",
+        "std::fs::remove_dir(p)?;",
+        "std::fs::remove_dir_all(p)?;",
+        "std::fs::set_permissions(p, perm)?;",
+    ]
+    for form in new_write_forms:
+        assert scan_text(form) == [1], f"path-based operation escaped the guard: {form}"
+    alias = 'use std::fs::write as write_unchecked;\nwrite_unchecked(p, b"x")?;\n'
+    assert scan_text(alias) == [1], "aliased path-based write import must be reviewed"
     print("check_tool_write_paths: self-test ok")
 
 
