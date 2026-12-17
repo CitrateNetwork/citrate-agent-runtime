@@ -537,7 +537,7 @@ fn write_state(fx: &Fx, turns: Vec<AssistantTurn>) -> (Arc<AppState>, Arc<Record
     let shell = crate::shell_run::ShellRunConfig {
         search_path: vec!["/bin".into(), "/usr/bin".into()],
         sandbox: citrate_agent_shell::sandbox::SandboxPolicy::new(SandboxMode::Off),
-        approval_timeout: Duration::from_secs(5),
+        approval_timeout: Some(Duration::from_secs(5)),
         auto_approve: None,
         commit_identity: crate::shell_run::GitIdentity::hermes(),
     };

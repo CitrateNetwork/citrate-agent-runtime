@@ -17,6 +17,8 @@
 //! - Records: `action_decisions_are_recorded_for_the_anchor`.
 //! - Explicit clear (HGW-W1, #74): `taint_clear_is_an_explicit_recorded_member_action`.
 //! - Ask, don't retry: `a_declined_action_tells_the_model_to_ask_not_retry`.
+//! - Parked run, counted for core's notification (D6, 0.6.3):
+//!   `a_waiting_card_is_counted_in_the_session_list`.
 
 #![cfg(unix)]
 
@@ -468,4 +470,129 @@ async fn a_declined_action_tells_the_model_to_ask_not_retry() {
         assert!(msg.contains("ask the member"), "{msg}");
         assert!(msg.contains("instead of retrying"), "{msg}");
     }
+}
+
+/// D6 (0.6.3): while an action card waits, `GET /sessions` counts it for that session
+/// (`waitingForMember`), which is what core reads to tell the member a run is parked; the count
+/// drops when the member answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_card_is_counted_in_the_session_list() {
+    let fx = Fx::new("taint-waiting-count");
+    let proj = fx.proj();
+    let f = proj.join("w.txt");
+    let turns = vec![
+        AssistantTurn::tools(vec![shell("c1", &["echo", "x"], &proj)]),
+        AssistantTurn::tools(vec![fs_write("c2", &f, "W")]),
+        AssistantTurn::text("ok"),
+    ];
+    let mgr = Arc::new(manager_with(&fx, turns, Some(shell_open())));
+    // A card with no deadline would hold the turn forever if an assertion below failed.
+    let _stop = StopAllOnDrop(mgr.clone());
+    let id = mgr.create(create_req(fx.rw_doc(), true)).expect("session");
+    let s = mgr.get(&id).expect("session");
+    let app = app_for(mgr.clone());
+    let waiting = |body: &serde_json::Value| {
+        body["sessions"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["id"] == id.as_str()))
+            .map(|x| x["waitingForMember"].clone())
+    };
+    let (_, before) = send(&app, "GET", "/sessions", None).await;
+    assert_eq!(waiting(&before), Some(serde_json::json!(0)));
+    mgr.send(&id, "go".into(), None).expect("send");
+    let mut card = serde_json::Value::Null;
+    for _ in 0..1500 {
+        let (_, sh) = send(&app, "GET", &format!("/sessions/{id}/shell/pending"), None).await;
+        if let Some(c) = sh["pending"].as_array().and_then(|a| a.first()).cloned() {
+            let (_, listed) = send(&app, "GET", "/sessions", None).await;
+            assert_eq!(
+                waiting(&listed),
+                Some(serde_json::json!(1)),
+                "the command card"
+            );
+            send(
+                &app,
+                "POST",
+                &format!("/sessions/{id}/shell/decide"),
+                Some(serde_json::json!({"id": c["id"], "allow": true, "argv": c["argv"], "cwd": c["cwd"]})),
+            )
+            .await;
+        }
+        let (_, ac) = send(
+            &app,
+            "GET",
+            &format!("/sessions/{id}/approvals/pending"),
+            None,
+        )
+        .await;
+        if let Some(c) = ac["pending"].as_array().and_then(|a| a.first()).cloned() {
+            card = c;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(card.is_object(), "no action card appeared");
+    assert_eq!(card["parked"], true, "{card}");
+    let (_, listed) = send(&app, "GET", "/sessions", None).await;
+    assert_eq!(waiting(&listed), Some(serde_json::json!(1)), "{listed}");
+    let (st, _) = send(
+        &app,
+        "POST",
+        &format!(
+            "/sessions/{id}/approvals/{}/decide",
+            card["id"].as_str().unwrap_or_default()
+        ),
+        Some(serde_json::json!({"allow": true, "subject": card["subject"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_done(&s).await;
+    let (_, after) = send(&app, "GET", "/sessions", None).await;
+    assert_eq!(waiting(&after), Some(serde_json::json!(0)));
+    assert_eq!(std::fs::read_to_string(&f).expect("w"), "W");
+}
+
+/// Stops every session of the manager when a test ends, pass or fail (cards have no deadline).
+struct StopAllOnDrop(Arc<sessions::SessionManager>);
+impl Drop for StopAllOnDrop {
+    fn drop(&mut self) {
+        self.0.stop_all();
+    }
+}
+
+/// D6 (0.6.3): closing a session with a parked card stops it (`finish`), so the card is declined
+/// and the turn ends instead of waiting forever; nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_releases_its_parked_card() {
+    let fx = Fx::new("taint-close-parked");
+    let proj = fx.proj();
+    let f = proj.join("never.txt");
+    let turns = vec![
+        AssistantTurn::tools(vec![fs_write("c1", &f, "N")]),
+        AssistantTurn::text("ok"),
+    ];
+    let mgr = Arc::new(manager_with(&fx, turns, Some(shell_open())));
+    let _stop = StopAllOnDrop(mgr.clone());
+    let id = mgr.create(create_req(fx.rw_doc(), true)).expect("session");
+    let s = mgr.get(&id).expect("session");
+    s.taint().taint("shell_run", "output");
+    mgr.send(&id, "go".into(), None).expect("send");
+    let mut parked = false;
+    for _ in 0..500 {
+        if s.action_pending()
+            .is_some_and(|p| p.iter().any(|c| c.parked))
+        {
+            parked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(parked, "no parked card appeared");
+    mgr.close(&id).expect("close");
+    wait_done(&s).await;
+    assert_eq!(s.action_pending().map(|p| p.len()), Some(0));
+    assert!(
+        !f.exists(),
+        "a card released by a close never runs its action"
+    );
 }

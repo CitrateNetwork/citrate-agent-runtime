@@ -15,7 +15,10 @@
 //! - an allow releases **that one call**, with those arguments. The session stays tainted, so
 //!   the next effectful call asks again (no approval is ever global). Clearing the taint is a
 //!   separate, explicit, recorded member action (`POST /sessions/:id/taint/clear`);
-//! - a decline, a session stop, or no decision within [`ACTION_APPROVAL_TIMEOUT`] declines it.
+//! - a decline or a session stop declines it. Owner decision D6 (0.6.3): with no decision the
+//!   card waits (the run is parked, not declined) until the member answers or the session stops;
+//!   core lists the waiting count per session (`waitingForMember` in `GET /sessions`) so it can
+//!   notify the member.
 //!
 //! The queue exists only for a session opened with `hicAware: true` (core's promise that a
 //! `hic: "required"` card always reaches a person, with no automatic path). Without it the
@@ -28,8 +31,6 @@ use serde::Serialize;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a card waits for the member before it is declined.
-pub const ACTION_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// At most this many cards wait at once per session.
 pub const MAX_WAITING: usize = 8;
 /// Longest summary line on a card.
@@ -54,8 +55,11 @@ pub struct ActionPending {
     pub hic_reason: String,
     /// Every tool that brought untrusted content into the session since it was last clean.
     pub taint_sources: Vec<String>,
-    /// Seconds left before it is declined for want of a decision.
+    /// Seconds left before it is declined for want of a decision; 0 when [`Self::parked`].
     pub expires_in_secs: u64,
+    /// D6: true when the card has no deadline and waits until the member decides or the session
+    /// stops.
+    pub parked: bool,
 }
 
 impl ActionPending {
@@ -72,6 +76,7 @@ impl ActionPending {
             hic_reason: reason.to_string(),
             taint_sources,
             expires_in_secs: 0,
+            parked: false,
         }
     }
 }
@@ -129,7 +134,8 @@ fn summary_line(tool: &str, subject: &str) -> String {
 
 struct Waiting {
     view: ActionPending,
-    deadline: Instant,
+    /// `None`: parked, no deadline (D6).
+    deadline: Option<Instant>,
     answer: Option<bool>,
 }
 
@@ -143,21 +149,28 @@ struct Inner {
 pub struct ActionApprovals {
     inner: Mutex<Inner>,
     cv: Condvar,
-    timeout: Duration,
+    /// `None` (production, D6): a card waits until the member decides or the session stops.
+    timeout: Option<Duration>,
 }
 
 impl Default for ActionApprovals {
+    /// D6: cards park with no deadline.
     fn default() -> Self {
-        Self::new(ACTION_APPROVAL_TIMEOUT)
+        ActionApprovals {
+            inner: Mutex::new(Inner::default()),
+            cv: Condvar::new(),
+            timeout: None,
+        }
     }
 }
 
 impl ActionApprovals {
+    /// Cards that are declined when `timeout` passes with no decision (tests and callers that
+    /// cannot park).
     pub fn new(timeout: Duration) -> Self {
         ActionApprovals {
-            inner: Mutex::new(Inner::default()),
-            cv: Condvar::new(),
-            timeout,
+            timeout: Some(timeout),
+            ..Self::default()
         }
     }
 
@@ -174,7 +187,9 @@ impl ActionApprovals {
             .filter(|w| w.answer.is_none())
             .map(|w| {
                 let mut v = w.view.clone();
-                v.expires_in_secs = w.deadline.saturating_duration_since(now).as_secs();
+                v.expires_in_secs = w
+                    .deadline
+                    .map_or(0, |d| d.saturating_duration_since(now).as_secs());
                 v
             })
             .collect()
@@ -210,10 +225,10 @@ impl ActionApprovals {
         Ok(())
     }
 
-    /// Park `view` until the member decides, it expires, or the session stops. `Ok(())` only for
-    /// an explicit allow.
+    /// Park `view` until the member decides, it expires (only when a limit was set), or the
+    /// session stops. `Ok(())` only for an explicit allow.
     pub fn request(&self, mut view: ActionPending, stop: &StopFlag) -> Result<(), String> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.timeout.map(|t| Instant::now() + t);
         let mut g = self.lock();
         if g.waiting.iter().filter(|w| w.answer.is_none()).count() >= MAX_WAITING {
             return Err("too many actions are already waiting for the member".to_string());
@@ -221,7 +236,8 @@ impl ActionApprovals {
         g.next += 1;
         let id = format!("act-{}", g.next);
         view.id = id.clone();
-        view.expires_in_secs = self.timeout.as_secs();
+        view.expires_in_secs = self.timeout.map_or(0, |t| t.as_secs());
+        view.parked = self.timeout.is_none();
         g.waiting.push(Waiting {
             view,
             deadline,
@@ -244,13 +260,16 @@ impl ActionApprovals {
                 break Err("the session was stopped before the member decided".to_string());
             }
             let now = Instant::now();
-            if now >= deadline {
-                break Err(format!(
-                    "no decision within {}s, so the action was declined",
-                    self.timeout.as_secs()
-                ));
+            let mut wait = Duration::from_millis(100);
+            if let Some(deadline) = deadline {
+                if now >= deadline {
+                    break Err(format!(
+                        "no decision within {}s, so the action was declined",
+                        self.timeout.map_or(0, |t| t.as_secs())
+                    ));
+                }
+                wait = wait.min(deadline - now);
             }
-            let wait = (deadline - now).min(Duration::from_millis(100));
             g = match self.cv.wait_timeout(g, wait) {
                 Ok((guard, _)) => guard,
                 Err(p) => p.into_inner().0,
@@ -293,7 +312,13 @@ mod tests {
         assert_eq!(v.hic, "required");
         assert_eq!(v.hic_reason, "because");
         let j = serde_json::to_value(&v).expect("json");
-        for k in ["callId", "hicReason", "taintSources", "expiresInSecs"] {
+        for k in [
+            "callId",
+            "hicReason",
+            "taintSources",
+            "expiresInSecs",
+            "parked",
+        ] {
             assert!(j.get(k).is_some(), "camelCase field {k} missing: {j}");
         }
         let long = ToolCall {
@@ -355,5 +380,48 @@ mod tests {
                 &StopFlag::default()
             )
             .is_err());
+    }
+
+    /// D6 (0.6.3): with no decision a card waits past any old limit, says it is parked, and
+    /// still releases on the member's answer; a stop still declines it.
+    #[test]
+    fn a_card_parks_until_the_member_answers() {
+        let a = Arc::new(ActionApprovals::default());
+        let a2 = a.clone();
+        let t = std::thread::spawn(move || {
+            a2.request(
+                ActionPending::for_call(&call(), "r", vec![]),
+                &StopFlag::default(),
+            )
+        });
+        let card = wait_for_card(&a);
+        assert!(card.parked, "{card:?}");
+        assert_eq!(card.expires_in_secs, 0);
+        // Longer than the limited queue below takes to decline: still waiting.
+        std::thread::sleep(Duration::from_millis(400));
+        let still = a.pending();
+        assert_eq!(
+            still.len(),
+            1,
+            "a parked card is never declined for want of a decision"
+        );
+        assert!(still[0].parked);
+        assert!(!t.is_finished());
+        a.decide(&card.id, true, &card.subject).expect("decide");
+        assert_eq!(t.join().expect("join"), Ok(()));
+
+        // A limited queue says it is not parked and counts down.
+        let limited = Arc::new(ActionApprovals::new(Duration::from_secs(60)));
+        let l2 = limited.clone();
+        let stop = StopFlag::default();
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            l2.request(ActionPending::for_call(&call(), "r", vec![]), &s2)
+        });
+        let card = wait_for_card(&limited);
+        assert!(!card.parked);
+        assert!(card.expires_in_secs > 0 && card.expires_in_secs <= 60);
+        stop.stop();
+        assert!(t.join().expect("join").is_err());
     }
 }

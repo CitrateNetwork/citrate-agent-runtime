@@ -265,6 +265,31 @@ async fn a_core_tool_the_app_never_answers_times_out_as_a_tool_error() {
     assert!(tr["content"].as_str().unwrap().contains("did not answer"));
 }
 
+/// D6 (0.6.3): in a session opened by the HIC-aware app, a core-hosted call has no deadline in
+/// the sidecar: core answers unwatched sessions itself, so a call still open here is one a member
+/// is looking at (an approval card), and the run waits for it instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_hic_aware_session_waits_for_the_app_past_the_old_deadline() {
+    let st = state_with(
+        vec![tc("c1", "node_status"), AssistantTurn::text("done")],
+        Duration::from_millis(300),
+    );
+    let id = create_with(&st, taint_body(Some(true))).await;
+    say(&st, &id, "status").await;
+    wait_for(&st, &id, "tool_call").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let s = post_result(
+        &st,
+        &id,
+        serde_json::json!({"callId": "c1", "status": "ok", "content": "height 7"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "the call was still waiting for the app");
+    let evs = wait_for(&st, &id, "done").await;
+    let tr = evs.iter().find(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!(tr["status"], "ok", "{tr}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_a_session_releases_a_waiting_tool_and_ends_the_turn() {
     let call = ToolCall {

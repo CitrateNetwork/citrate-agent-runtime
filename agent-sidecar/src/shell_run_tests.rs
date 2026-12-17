@@ -111,7 +111,7 @@ fn cfg_with(sandbox: SandboxPolicy) -> ShellRunConfig {
     ShellRunConfig {
         search_path: vec![PathBuf::from("/bin"), PathBuf::from("/usr/bin")],
         sandbox,
-        approval_timeout: Duration::from_secs(10),
+        approval_timeout: Some(Duration::from_secs(10)),
         auto_approve: None,
         commit_identity: GitIdentity::hermes(),
     }
@@ -191,7 +191,8 @@ fn shell_run_is_off_unless_the_env_flag_is_exactly_1() {
     .unwrap();
     assert_eq!(c.sandbox.mode(), SandboxMode::Required);
     assert_eq!(c.search_path, vec![PathBuf::from("/opt/x/bin")]);
-    assert_eq!(c.approval_timeout, APPROVAL_TIMEOUT);
+    // D6 (0.6.3): production commands park until the member decides; no limit.
+    assert_eq!(c.approval_timeout, None);
     // HGW-5: the shipped auto-approve list is on by default; `0` turns it off.
     assert!(c.auto_approve.is_some());
     let off = ShellRunConfig::from_env_vars(vars(&[
@@ -337,7 +338,7 @@ fn a_decision_must_carry_the_argv_and_cwd_that_were_shown() {
 fn an_unanswered_approval_expires_as_declined() {
     let fx = Fx::new();
     let mut cfg = cfg_open();
-    cfg.approval_timeout = Duration::from_millis(200);
+    cfg.approval_timeout = Some(Duration::from_millis(200));
     let s = session(&fx, &cfg);
     let out = s
         .host(TaintState::default(), StopFlag::default(), false)
@@ -363,6 +364,34 @@ fn a_session_stop_declines_a_waiting_command() {
     stop.stop();
     assert!(matches!(h.join().unwrap(), ToolOutcome::Denied(_)));
     assert!(approvals.pending().is_empty());
+}
+
+/// D6 (0.6.3): with the production setting (no limit) a command waits past any old limit, its
+/// card says it is parked, and it still runs on the member's allow.
+#[test]
+fn with_no_limit_a_command_parks_until_the_member_answers() {
+    let fx = Fx::new();
+    let mut cfg = cfg_open();
+    cfg.approval_timeout = None;
+    let s = session(&fx, &cfg);
+    let approvals = s.approvals().clone();
+    let h = spawn(
+        s.host(TaintState::default(), StopFlag::default(), false),
+        call("c1", &["echo", "parked"], &fx.proj()),
+    );
+    let p = wait_pending(&approvals);
+    assert!(p.parked, "{p:?}");
+    assert_eq!(p.expires_in_secs, 0);
+    assert_eq!(serde_json::to_value(&p).unwrap()["parked"], true);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        approvals.pending().len(),
+        1,
+        "still waiting, never declined"
+    );
+    assert!(!h.is_finished());
+    approvals.decide(&p.id, true, &p.argv, &p.cwd).unwrap();
+    assert!(matches!(h.join().unwrap(), ToolOutcome::Ok(_)));
 }
 
 // ------------------------------------------------------------------------------------------

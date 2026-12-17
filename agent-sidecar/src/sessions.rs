@@ -551,6 +551,9 @@ pub struct SessionSummary {
     /// The persona the session applies, if any.
     pub persona: Option<String>,
     pub pending_core_calls: Vec<String>,
+    /// D6 (0.6.3): the sidecar's own approval cards in this session that wait for the member
+    /// (action, `shell_run` and MCP cards), so core can tell the member a run is parked.
+    pub waiting_for_member: usize,
 }
 
 struct EventLog {
@@ -891,7 +894,15 @@ impl Session {
             last_seq,
             persona: self.persona.as_ref().map(|p| p.id.clone()),
             pending_core_calls: self.pending_core_calls(),
+            waiting_for_member: self.waiting_for_member(),
         }
+    }
+
+    /// D6: how many of this session's own approval cards are waiting for the member.
+    pub fn waiting_for_member(&self) -> usize {
+        self.action_pending().map_or(0, |v| v.len())
+            + self.shell_pending().map_or(0, |v| v.len())
+            + self.mcp_pending().map_or(0, |v| v.len())
     }
 
     /// Long-poll: return new events as soon as there are any, or after `wait` with none.
@@ -998,7 +1009,11 @@ impl EventSink for SessionSink {
 /// Executes core-hosted tools by waiting for citrate-core to post the result.
 struct CoreHost {
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<ToolOutcome>>>>,
-    deadline: Duration,
+    /// `None` for an HIC-aware session (owner decision D6, 0.6.3): the call waits until core
+    /// answers or the session stops. Core answers every call of a session its view is not
+    /// watching at once (its headless dispatcher), so only a call a member is looking at, such as
+    /// an approval card, waits; that wait is the parked run. `Some` for other clients.
+    deadline: Option<Duration>,
     stop: StopFlag,
     /// Core promised to route `hic: "required"` calls to a person (see `CreateSessionReq`).
     hic_aware: bool,
@@ -1046,11 +1061,13 @@ impl ToolHost for CoreHost {
                     if self.stop.is_stopped() {
                         break ToolOutcome::Error("stopped before the app answered".into());
                     }
-                    if started.elapsed() >= self.deadline {
-                        break ToolOutcome::Error(format!(
-                            "the app did not answer within {}s",
-                            self.deadline.as_secs()
-                        ));
+                    if let Some(deadline) = self.deadline {
+                        if started.elapsed() >= deadline {
+                            break ToolOutcome::Error(format!(
+                                "the app did not answer within {}s",
+                                deadline.as_secs()
+                            ));
+                        }
                     }
                 }
             }
@@ -2259,7 +2276,7 @@ impl SessionManager {
     ) -> ToolRegistry {
         let core = Arc::new(CoreHost {
             pending: session.pending.clone(),
-            deadline: self.core_tool_deadline,
+            deadline: (!session.hic_aware).then_some(self.core_tool_deadline),
             stop: session.stop.clone(),
             hic_aware: session.hic_aware,
             armed: Mutex::new(HashMap::new()),

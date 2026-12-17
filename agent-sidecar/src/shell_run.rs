@@ -31,7 +31,8 @@
 //!    it resolves to, the canonical cwd, the timeout, the sandbox) that citrate-core shows as an
 //!    approval card (`GET /sessions/:id/shell/pending`). The member's decision
 //!    (`POST /sessions/:id/shell/decide`) must carry the argv and cwd that were shown; anything
-//!    else is refused. No decision within [`APPROVAL_TIMEOUT`], or a session stop, declines it.
+//!    else is refused. A decline or a session stop declines it; with no decision the command
+//!    waits (owner decision D6: parked, not declined) until the member answers.
 //! 4. **Runs in the OS sandbox**, after the grant check is repeated: no network, writes only in
 //!    the grant's folder and a scratch HOME, a wall-clock timeout that kills the process group,
 //!    and stdout/stderr captured up to [`OUTPUT_CAP`] bytes each.
@@ -64,8 +65,6 @@ pub const SHELL_RUN_ENV: &str = "CITRATE_HERMES_SHELL_RUN";
 /// The search path programs are resolved from (absolute dirs, a platform path list). Unset = the
 /// system dirs plus the per-user Foundry, pipx, cargo and Go bin dirs (as the toolchain).
 pub const SHELL_PATH_ENV: &str = "CITRATE_HERMES_SHELL_PATH";
-/// How long a command waits for the member's decision.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Wall-clock limits for one command, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
@@ -90,7 +89,10 @@ pub struct ShellRunConfig {
     pub search_path: Vec<PathBuf>,
     /// Production is always [`SandboxMode::Required`].
     pub sandbox: SandboxPolicy,
-    pub approval_timeout: Duration,
+    /// `None` (production, owner decision D6): a command waits for the member's decision until
+    /// they answer or the session stops (the run is parked, not declined). `Some`: declined when
+    /// that much time passes with no decision.
+    pub approval_timeout: Option<Duration>,
     /// HGW-5: commands that may run without a card (see the module docs). `None` = every command
     /// asks.
     pub auto_approve: Option<Arc<crate::auto_approve::AutoApproveList>>,
@@ -140,7 +142,7 @@ impl ShellRunConfig {
         Some(ShellRunConfig {
             search_path,
             sandbox: SandboxPolicy::new(SandboxMode::Required),
-            approval_timeout: APPROVAL_TIMEOUT,
+            approval_timeout: None,
             auto_approve,
             commit_identity,
         })
@@ -211,8 +213,11 @@ pub struct ShellPending {
     pub cwd: String,
     pub timeout_secs: u64,
     pub sandbox: SandboxSummary,
-    /// Seconds left before it is declined for want of a decision.
+    /// Seconds left before it is declined for want of a decision; 0 when [`Self::parked`].
     pub expires_in_secs: u64,
+    /// D6: true when the card has no deadline and waits until the member decides or the session
+    /// stops.
+    pub parked: bool,
     /// HGW-1: why this command is gated beyond the usual card, when the session is tainted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hic_reason: Option<String>,
@@ -223,7 +228,8 @@ pub struct ShellPending {
 
 struct Waiting {
     view: ShellPending,
-    deadline: Instant,
+    /// `None`: parked, no deadline (D6).
+    deadline: Option<Instant>,
     answer: Option<bool>,
 }
 
@@ -254,7 +260,9 @@ impl ShellApprovals {
             .filter(|w| w.answer.is_none())
             .map(|w| {
                 let mut v = w.view.clone();
-                v.expires_in_secs = w.deadline.saturating_duration_since(now).as_secs();
+                v.expires_in_secs = w
+                    .deadline
+                    .map_or(0, |d| d.saturating_duration_since(now).as_secs());
                 v
             })
             .collect()
@@ -281,20 +289,21 @@ impl ShellApprovals {
         Ok(())
     }
 
-    /// Park `view` until the member decides, it expires, or `stopped()` turns true. `Ok(())`
-    /// only for an explicit allow.
+    /// Park `view` until the member decides, `timeout` passes (when there is one), or
+    /// `stopped()` turns true. `Ok(())` only for an explicit allow.
     fn request(
         &self,
         mut view: ShellPending,
-        timeout: Duration,
+        timeout: Option<Duration>,
         stopped: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = timeout.map(|t| Instant::now() + t);
         let mut g = self.lock();
         g.next += 1;
         let id = format!("sh-{}", g.next);
         view.id = id.clone();
-        view.expires_in_secs = timeout.as_secs();
+        view.expires_in_secs = timeout.map_or(0, |t| t.as_secs());
+        view.parked = timeout.is_none();
         g.waiting.push(Waiting {
             view,
             deadline,
@@ -317,13 +326,16 @@ impl ShellApprovals {
                 break Err("the session was stopped before the member decided".to_string());
             }
             let now = Instant::now();
-            if now >= deadline {
-                break Err(format!(
-                    "no decision within {}s, so the command was declined",
-                    timeout.as_secs()
-                ));
+            let mut wait = Duration::from_millis(100);
+            if let Some(deadline) = deadline {
+                if now >= deadline {
+                    break Err(format!(
+                        "no decision within {}s, so the command was declined",
+                        timeout.map_or(0, |t| t.as_secs())
+                    ));
+                }
+                wait = wait.min(deadline - now);
             }
-            let wait = (deadline - now).min(Duration::from_millis(100));
             g = match self.cv.wait_timeout(g, wait) {
                 Ok((guard, _)) => guard,
                 Err(p) => p.into_inner().0,
@@ -352,7 +364,7 @@ pub struct ShellRunSession {
     auto_allowed: bool,
     records: Option<Arc<citrate_agent_records::DecisionLog>>,
     approvals: Arc<ShellApprovals>,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     commit_identity: Arc<GitIdentity>,
 }
 
@@ -444,7 +456,7 @@ pub struct ShellRunHost {
     opt_ins: Arc<crate::auto_approve::ProjectOptIns>,
     records: Option<Arc<citrate_agent_records::DecisionLog>>,
     approvals: Arc<ShellApprovals>,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     commit_identity: Arc<GitIdentity>,
     taint: TaintState,
     stop: StopFlag,
@@ -724,6 +736,7 @@ impl ShellRunHost {
             timeout_secs: plan.timeout.as_secs(),
             sandbox: plan.sandbox.clone(),
             expires_in_secs: 0,
+            parked: false,
             hic_reason: hic_reason.map(str::to_string),
             taint_sources: if hic_reason.is_some() {
                 self.taint.sources().unwrap_or_default()
