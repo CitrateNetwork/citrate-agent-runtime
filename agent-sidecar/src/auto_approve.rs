@@ -28,6 +28,7 @@ pub const AUTO_APPROVE_ENV: &str = "CITRATE_HERMES_AUTO_APPROVE";
 const MAX_SCRIPT_NAME: usize = 64;
 const MAX_PATTERN: usize = 256;
 const MAX_TEXT: usize = 4096;
+const MAX_BRANCH_NAME: usize = 100;
 
 /// What one argument may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,9 @@ pub enum Kind {
     Text,
     /// Digits only.
     Count,
+    /// A local git branch name (0.6.3 AI-8): letters, digits, `.`, `_`, `-` and `/`, at most 100
+    /// bytes; no leading `-`, `.` or `/`, no `..`, `//` or `/.`, no trailing `/`, `.` or `.lock`.
+    BranchName,
     /// No argument of this kind is allowed.
     None,
 }
@@ -73,9 +77,25 @@ impl Kind {
             Kind::Pattern => !v.is_empty() && v.len() <= MAX_PATTERN && !v.starts_with('-'),
             Kind::Text => v.len() <= MAX_TEXT,
             Kind::Count => !v.is_empty() && v.len() <= 9 && v.bytes().all(|b| b.is_ascii_digit()),
+            Kind::BranchName => branch_name(v),
             Kind::None => false,
         }
     }
+}
+
+/// A stricter subset of `git check-ref-format --branch`: nothing that git reads as an option, a
+/// revision expression (`@{`, `~`, `^`, `:`), a path outside the ref store, or a lock file.
+fn branch_name(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_BRANCH_NAME
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        && !v.starts_with(['-', '.', '/'])
+        && !v.ends_with(['/', '.'])
+        && !v.ends_with(".lock")
+        && !v.contains("..")
+        && !v.contains("//")
+        && !v.contains("/.")
 }
 
 fn relative_path(v: &str) -> bool {
@@ -407,6 +427,11 @@ mod tests {
                 v(&["git", "commit", "-m", "init; rm -rf / $(id)"]),
                 "git-commit",
             ),
+            (v(&["git", "branch"]), "git-branch"),
+            (v(&["git", "branch", "agent/fix-1"]), "git-branch"),
+            (v(&["git", "switch", "agent/fix-1"]), "git-branch"),
+            (v(&["git", "switch", "-c", "agent/hermes/fix_2.1"]), "git-branch"),
+            (v(&["git", "switch", "--create=agent/x"]), "git-branch"),
         ] {
             assert_eq!(l.matching(&argv), Some(id), "{argv:?}");
         }
@@ -425,6 +450,7 @@ mod tests {
                 "cargo-offline",
                 "forge-build-test",
                 "git-add",
+                "git-branch",
                 "git-commit",
                 "git-diff",
                 "git-status",
@@ -447,6 +473,7 @@ mod tests {
             v(&["git", "diff"]),
             v(&["git", "add", "."]),
             v(&["git", "commit", "-m", "x"]),
+            v(&["git", "switch", "-c", "x"]),
         ] {
             assert!(l.matching_rule(&argv).expect("listed").opt_in, "{argv:?}");
         }
@@ -587,5 +614,60 @@ mod tests {
         assert_eq!(l.matching(&v(&["ls"])), Some("only-ls"));
         assert_eq!(l.matching(&v(&["git", "status"])), None);
         assert!(AutoApproveList::from_env_value(Some("/nonexistent/list.toml")).is_err());
+    }
+
+    /// 0.6.3 AI-8 (D12): the branch rule makes and switches local branches only. Deleting,
+    /// renaming, forcing, tracking a remote, pushing and revision expressions never match, so
+    /// they keep their card.
+    #[test]
+    fn the_branch_rule_is_local_and_never_pushes() {
+        let l = list();
+        for argv in [
+            v(&["git", "branch", "-d", "main"]),
+            v(&["git", "branch", "-D", "main"]),
+            v(&["git", "branch", "-m", "main", "old"]),
+            v(&["git", "branch", "-f", "main", "HEAD~3"]),
+            v(&["git", "branch", "--set-upstream-to=origin/main"]),
+            v(&["git", "branch", "a", "b"]),
+            v(&["git", "switch", "--force", "main"]),
+            v(&["git", "switch", "-C", "main"]),
+            v(&["git", "switch", "--detach", "HEAD"]),
+            v(&["git", "switch", "-"]),
+            v(&["git", "switch", "HEAD~1"]),
+            v(&["git", "switch", "main@{1}"]),
+            v(&["git", "switch", "-c", "-x"]),
+            v(&["git", "switch", "-c", "../x"]),
+            v(&["git", "switch", "-c", "a..b"]),
+            v(&["git", "switch", "-c", "a//b"]),
+            v(&["git", "switch", "-c", "a/.b"]),
+            v(&["git", "switch", "-c", ".hidden"]),
+            v(&["git", "switch", "-c", "/abs"]),
+            v(&["git", "switch", "-c", "x/"]),
+            v(&["git", "switch", "-c", "x."]),
+            v(&["git", "switch", "-c", "x.lock"]),
+            v(&["git", "switch", "-c", "a b"]),
+            v(&["git", "switch", "-c", "a:b"]),
+            v(&["git", "switch", "-c", &"a".repeat(101)]),
+            v(&["git", "push", "origin", "agent/fix-1"]),
+            v(&["git", "checkout", "-b", "x"]),
+            v(&["git", "fetch"]),
+        ] {
+            assert_eq!(l.matching(&argv), None, "{argv:?}");
+        }
+        assert_eq!(
+            l.matching(&v(&["git", "switch", "-c", &"a".repeat(100)])),
+            Some("git-branch")
+        );
+        // Nothing on the list pushes or fetches.
+        for r in &l.rules {
+            assert!(
+                !(r.program == "git"
+                    && r.subcommands
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "push" | "fetch" | "pull" | "remote"))),
+                "{}",
+                r.id
+            );
+        }
     }
 }
