@@ -454,7 +454,7 @@ async fn the_list_in_effect_is_readable_for_the_app() {
                 .collect()
         })
         .unwrap_or_default();
-    assert_eq!(opt_in.len(), 10, "{body}");
+    assert_eq!(opt_in.len(), 11, "{body}");
     for id in [
         "node-script",
         "npm-run",
@@ -462,6 +462,7 @@ async fn the_list_in_effect_is_readable_for_the_app() {
         "cargo-offline",
         "git-add",
         "git-commit",
+        "git-branch",
     ] {
         assert!(opt_in.contains(&id), "{body}");
     }
