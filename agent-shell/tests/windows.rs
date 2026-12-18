@@ -269,6 +269,7 @@ fn cleanup_error_makes_serialized_report_fail() {
         exit_code: Some(0),
         signal: None,
         timed_out: false,
+        cancelled: false,
         timeout_ms: 20_000,
         duration_ms: 10,
         stdout: String::new(),

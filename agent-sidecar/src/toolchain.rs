@@ -949,6 +949,7 @@ mod tests {
             exit_code: Some(0),
             signal: None,
             timed_out: false,
+            cancelled: false,
             timeout_ms: 1_000,
             duration_ms: 10,
             stdout: "not verifier output".into(),
