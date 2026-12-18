@@ -190,3 +190,16 @@ flags = ["-a", "--all", "-q", "--quiet"]
 value_flags = { "-m" = "text", "--message" = "text" }
 require_one_of = ["-m", "--message"]
 operands = "none"
+
+# 0.6.3 AI-8 (opt-in): makes or switches to a local branch (`git branch <name>`,
+# `git switch <name>`, `git switch -c <name>`). Opt-in like every git command other than `init`
+# (a switch runs the repository's checkout hooks and filters). Nothing leaves the computer: the
+# sandbox has no network, and push is not on this list, so it always asks (owner decision D12).
+[[rule]]
+id = "git-branch"
+opt_in = true
+program = "git"
+subcommands = ["branch", "switch"]
+value_flags = { "-c" = "branch-name", "--create" = "branch-name" }
+operands = "branch-name"
+max_operands = 1

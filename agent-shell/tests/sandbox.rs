@@ -669,6 +669,67 @@ mod macos {
     }
 
     #[test]
+    fn cancel_kills_the_whole_tree_under_seatbelt() {
+        use std::time::{Duration, Instant};
+        let fx = Fx::new();
+        let r = scoped(fx.grant(), required());
+        let token = citrate_agent_shell::CancelToken::new();
+        let pidfile = fx.grant().join("pidfile");
+        let canceller = {
+            let token = token.clone();
+            let pidfile = pidfile.clone();
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                while !std::fs::read_to_string(&pidfile)
+                    .map(|s| s.ends_with('\n'))
+                    .unwrap_or(false)
+                    && t0.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                token.cancel();
+            })
+        };
+        let t0 = Instant::now();
+        let rep = r
+            .run_with_cancel(
+                &sh("sleep 30 & echo $! > pidfile; wait", &fx.grant())
+                    .timeout(Duration::from_secs(60)),
+                &token,
+            )
+            .expect("run");
+        canceller.join().expect("canceller");
+        assert!(rep.sandbox.enforced);
+        assert!(rep.cancelled, "{rep:?}");
+        assert!(!rep.timed_out, "{rep:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t0.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pidfile)
+            .expect("pidfile")
+            .trim()
+            .to_string();
+        let alive = || {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .expect("ps");
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            out.status.success() && !stat.is_empty() && !stat.starts_with('Z')
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !alive(),
+            "grandchild {pid} survived the cancel under Seatbelt"
+        );
+    }
+
+    #[test]
     fn writes_inside_the_grant_are_allowed() {
         let fx = Fx::new();
         let r = scoped(fx.grant(), required());
@@ -1013,6 +1074,77 @@ mod linux {
         assert!(rep.sandbox.enforced);
         assert_eq!(rep.exit_code, Some(0), "stderr: {}", rep.stderr);
         assert_git_everywhere_cleaned(&fx.grant(), &rep.git_warnings);
+    }
+
+    /// Live processes whose command line is exactly `argv` (read from /proc).
+    fn processes_running(argv: &[&str]) -> Vec<String> {
+        let want: Vec<u8> = argv
+            .iter()
+            .flat_map(|a| [a.as_bytes(), b"\0"].concat())
+            .collect();
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let pid = e.file_name().to_string_lossy().into_owned();
+                if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if std::fs::read(e.path().join("cmdline")).ok().as_deref() == Some(&want[..]) {
+                    found.push(pid);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn cancel_kills_the_whole_tree_under_bwrap() {
+        let Some(p) = required() else { return };
+        let fx = Fx::new();
+        let r = scoped(fx.grant(), p);
+        let token = citrate_agent_shell::CancelToken::new();
+        let ready = fx.grant().join("ready");
+        let canceller = {
+            let token = token.clone();
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                while !ready.exists() && t0.elapsed() < std::time::Duration::from_secs(10) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                token.cancel();
+            })
+        };
+        let t0 = std::time::Instant::now();
+        // A distinctive sleep length so the grandchild can be found in /proc from outside the
+        // sandbox's pid namespace.
+        let rep = r
+            .run_with_cancel(
+                &sh("sleep 31517 & echo up > ready; wait", &fx.grant())
+                    .timeout(std::time::Duration::from_secs(60)),
+                &token,
+            )
+            .expect("run");
+        canceller.join().expect("canceller");
+        assert!(rep.sandbox.enforced);
+        assert!(rep.cancelled, "{rep:?}");
+        assert!(!rep.timed_out, "{rep:?}");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            t0.elapsed()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !processes_running(&["sleep", "31517"]).is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            processes_running(&["sleep", "31517"]),
+            Vec::<String>::new(),
+            "the sandboxed grandchild survived the cancel"
+        );
     }
 
     #[test]
