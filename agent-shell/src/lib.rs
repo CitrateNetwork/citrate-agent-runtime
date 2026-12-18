@@ -26,6 +26,9 @@
 //!   is killed with `SIGKILL`. Leftover group members are also killed when the leader exits.
 //!   On Windows the same guarantee comes from a per-run Job Object (`TerminateJobObject`,
 //!   `KILL_ON_JOB_CLOSE`); see the Windows section below.
+//! - **Cancellation.** [`ShellRunner::run_with_cancel`] takes a [`CancelToken`]. A token
+//!   cancelled before the process starts means nothing starts; one cancelled while it runs
+//!   kills the whole tree the same way a timeout does, and the report says `cancelled`.
 //! - **Capped capture.** stdout and stderr are captured separately up to per-stream byte caps,
 //!   with a truncation marker and the true byte count, and drained to EOF so a chatty child
 //!   never blocks on a full pipe. HGW-4: a capped stream keeps its first half-cap and its last
@@ -100,7 +103,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -139,6 +142,8 @@ pub enum ShellError {
     Spawn { program: String, reason: String },
     /// The policy requires the OS sandbox and no backend works on this machine; nothing ran.
     SandboxUnavailable { reason: String },
+    /// The run's [`CancelToken`] was cancelled before the process was started; nothing ran.
+    Cancelled { program: String },
 }
 
 impl fmt::Display for ShellError {
@@ -183,6 +188,9 @@ impl fmt::Display for ShellError {
                 f,
                 "the OS sandbox is required but not available on this machine ({reason}); nothing ran"
             ),
+            ShellError::Cancelled { program } => {
+                write!(f, "{program:?} was cancelled before it started; nothing ran")
+            }
         }
     }
 }
@@ -202,6 +210,7 @@ impl ShellError {
             ShellError::InvalidPolicy { .. } => "invalid_policy",
             ShellError::Spawn { .. } => "spawn_failed",
             ShellError::SandboxUnavailable { .. } => "sandbox_unavailable",
+            ShellError::Cancelled { .. } => "cancelled",
         }
     }
 }
@@ -837,6 +846,9 @@ pub struct RunReport {
     pub signal: Option<i32>,
     /// The wall-clock timeout fired and the process group was killed.
     pub timed_out: bool,
+    /// The run's [`CancelToken`] was cancelled while the process ran, and the whole process
+    /// tree was killed. Never set together with `timed_out`.
+    pub cancelled: bool,
     /// The effective timeout, after clamping.
     pub timeout_ms: u64,
     pub duration_ms: u64,
@@ -864,9 +876,12 @@ pub struct RunReport {
 }
 
 impl RunReport {
-    /// Exited normally with code 0, did not time out, and completed cleanup.
+    /// Exited normally with code 0, did not time out, was not cancelled, and completed cleanup.
     pub fn passed(&self) -> bool {
-        self.exit_code == Some(0) && !self.timed_out && self.cleanup_error.is_none()
+        self.exit_code == Some(0)
+            && !self.timed_out
+            && !self.cancelled
+            && self.cleanup_error.is_none()
     }
 
     /// The report as a JSON object, plus a derived `passed` field.
@@ -880,6 +895,42 @@ impl RunReport {
             }
             Err(e) => serde_json::json!({ "error": format!("report serialization failed: {e}") }),
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// Cancellation
+// ------------------------------------------------------------------------------------------
+
+/// A handle that stops a run started with [`ShellRunner::run_with_cancel`]. Cheap to clone:
+/// every clone shares one flag, so a copy can be handed to another thread (a job table, a
+/// session stop) while the run blocks on its own thread.
+///
+/// Cancelling is one-way and permanent. A run whose token is already cancelled when it is
+/// about to start the process starts nothing and returns [`ShellError::Cancelled`]. A run
+/// that is already running sees the cancel within one poll of its wait loop (at most
+/// 25 ms), kills its whole process tree the same way a timeout does (the process group on
+/// Unix, which holds the bubblewrap or Seatbelt wrapper and everything inside it; the Job
+/// Object on Windows), and reports [`RunReport::cancelled`].
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// A token nobody has cancelled yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask every run holding this token (or a clone of it) to stop.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`CancelToken::cancel`] has been called on this token or any clone of it.
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
     }
 }
 
@@ -1080,6 +1131,21 @@ impl ShellRunner {
 
     /// Run one request to completion (or timeout). Blocking.
     pub fn run(&self, req: &RunRequest) -> Result<RunReport, ShellError> {
+        self.run_with_cancel(req, &CancelToken::new())
+    }
+
+    /// Run one request to completion, timeout, or cancellation through `cancel`. Blocking.
+    ///
+    /// When `cancel` is already cancelled at the moment the process would start, nothing is
+    /// started and the result is [`ShellError::Cancelled`]. When it is cancelled while the
+    /// process runs, the whole process tree is killed and the report has `cancelled: true`
+    /// (and `timed_out: false`). A process that had already exited on its own is reported as
+    /// it exited.
+    pub fn run_with_cancel(
+        &self,
+        req: &RunRequest,
+        cancel: &CancelToken,
+    ) -> Result<RunReport, ShellError> {
         let plan = self.plan(req)?;
 
         let scratch = ScratchDir::create().map_err(|e| ShellError::Spawn {
@@ -1162,6 +1228,12 @@ impl ShellRunner {
             program: req.program.clone(),
             reason: format!("cannot create the process tree container: {e}"),
         })?;
+        // Last point before anything starts: a cancelled token starts nothing.
+        if cancel.is_cancelled() {
+            return Err(ShellError::Cancelled {
+                program: req.program.clone(),
+            });
+        }
         let started = Instant::now();
         let mut child = cmd.spawn().map_err(|e| ShellError::Spawn {
             program: req.program.clone(),
@@ -1176,15 +1248,17 @@ impl ShellRunner {
         let err = Capture::spawn_reader(child.stderr.take(), self.policy.stderr_cap);
 
         #[cfg(unix)]
-        let (status, timed_out) = wait_with_deadline(&mut child, &tree, started + plan.timeout);
+        let (status, ended) = wait_with_deadline(&mut child, &tree, started + plan.timeout, cancel);
         #[cfg(unix)]
         let cleanup_error = None;
         #[cfg(windows)]
-        let (status, timed_out, mut cleanup_error) = {
-            let waited = wait_with_deadline(&mut child, &tree, started + plan.timeout);
+        let (status, ended, mut cleanup_error) = {
+            let waited = wait_with_deadline(&mut child, &tree, started + plan.timeout, cancel);
             drop(tree);
-            (waited.status, waited.timed_out, waited.cleanup_error)
+            (waited.status, waited.ended, waited.cleanup_error)
         };
+        let timed_out = ended == WaitEnd::TimedOut;
+        let cancelled = ended == WaitEnd::Cancelled;
         // Reap anything the leader left behind in its group. (A group id is not reused while
         // any member is alive; when none is left this is a no-op.)
         #[cfg(unix)]
@@ -1225,6 +1299,7 @@ impl ShellRunner {
             exit_code,
             signal,
             timed_out,
+            cancelled,
             timeout_ms: duration_ms(plan.timeout),
             duration_ms: duration_ms(duration),
             stdout: out.text,
@@ -1473,38 +1548,59 @@ fn exit_signal(_: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// Poll the child until it exits or the deadline passes; on deadline kill the whole group and
-/// reap the leader. Returns `(status, timed_out)`; status is `None` only if waiting failed.
+/// How the wait loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitEnd {
+    /// The leader exited on its own (or waiting on it failed).
+    Exited,
+    /// The wall-clock deadline passed and the tree was killed.
+    TimedOut,
+    /// The run's [`CancelToken`] was cancelled and the tree was killed.
+    Cancelled,
+}
+
+/// The longest the wait loop sleeps between polls, which bounds how late a timeout or a
+/// cancel is seen.
+const WAIT_POLL_MAX: Duration = Duration::from_millis(25);
+
+/// Poll the child until it exits, the deadline passes, or `cancel` is cancelled; on deadline
+/// or cancel kill the whole group and reap the leader. Returns the leader's status (`None`
+/// only if waiting failed) and how the wait ended.
 #[cfg(unix)]
 fn wait_with_deadline(
     child: &mut Child,
     tree: &ProcessTree,
     deadline: Instant,
-) -> (Option<std::process::ExitStatus>, bool) {
+    cancel: &CancelToken,
+) -> (Option<std::process::ExitStatus>, WaitEnd) {
     let mut sleep = Duration::from_millis(2);
     loop {
         match child.try_wait() {
-            Ok(Some(s)) => return (Some(s), false),
+            Ok(Some(s)) => return (Some(s), WaitEnd::Exited),
             Ok(None) => {}
             Err(_) => {
                 tree.kill();
-                return (child.wait().ok(), false);
+                return (child.wait().ok(), WaitEnd::Exited);
             }
+        }
+        if cancel.is_cancelled() {
+            tree.kill();
+            return (child.wait().ok(), WaitEnd::Cancelled);
         }
         let now = Instant::now();
         if now >= deadline {
             tree.kill();
-            return (child.wait().ok(), true);
+            return (child.wait().ok(), WaitEnd::TimedOut);
         }
         std::thread::sleep(sleep.min(deadline - now));
-        sleep = (sleep * 2).min(Duration::from_millis(25));
+        sleep = (sleep * 2).min(WAIT_POLL_MAX);
     }
 }
 
 #[cfg(windows)]
 struct WindowsWait {
     status: Option<std::process::ExitStatus>,
-    timed_out: bool,
+    ended: WaitEnd,
     cleanup_error: Option<String>,
 }
 
@@ -1523,10 +1619,16 @@ fn finish_windows_cleanup(
     (status, cleanup_failures(job_error, leader_error))
 }
 
-/// Poll the Windows leader until it exits or the execution deadline passes. Once adoption has
-/// succeeded, every path returns the available run facts and any bounded-cleanup failure.
+/// Poll the Windows leader until it exits, the execution deadline passes, or `cancel` is
+/// cancelled (then the Job Object is terminated). Once adoption has succeeded, every path
+/// returns the available run facts and any bounded-cleanup failure.
 #[cfg(windows)]
-fn wait_with_deadline(child: &mut Child, tree: &ProcessTree, deadline: Instant) -> WindowsWait {
+fn wait_with_deadline(
+    child: &mut Child,
+    tree: &ProcessTree,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> WindowsWait {
     let mut sleep = Duration::from_millis(2);
     loop {
         match child.try_wait() {
@@ -1535,7 +1637,7 @@ fn wait_with_deadline(child: &mut Child, tree: &ProcessTree, deadline: Instant) 
                     finish_windows_cleanup(child, tree, Instant::now() + WINDOWS_CLEANUP_GRACE);
                 return WindowsWait {
                     status: Some(status),
-                    timed_out: false,
+                    ended: WaitEnd::Exited,
                     cleanup_error,
                 };
             }
@@ -1550,10 +1652,19 @@ fn wait_with_deadline(child: &mut Child, tree: &ProcessTree, deadline: Instant) 
                 );
                 return WindowsWait {
                     status,
-                    timed_out: false,
+                    ended: WaitEnd::Exited,
                     cleanup_error,
                 };
             }
+        }
+        if cancel.is_cancelled() {
+            let cleanup_deadline = Instant::now() + WINDOWS_CLEANUP_GRACE;
+            let (status, cleanup_error) = finish_windows_cleanup(child, tree, cleanup_deadline);
+            return WindowsWait {
+                status,
+                ended: WaitEnd::Cancelled,
+                cleanup_error,
+            };
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1561,12 +1672,12 @@ fn wait_with_deadline(child: &mut Child, tree: &ProcessTree, deadline: Instant) 
             let (status, cleanup_error) = finish_windows_cleanup(child, tree, cleanup_deadline);
             return WindowsWait {
                 status,
-                timed_out: true,
+                ended: WaitEnd::TimedOut,
                 cleanup_error,
             };
         }
         std::thread::sleep(sleep.min(deadline - now));
-        sleep = (sleep * 2).min(Duration::from_millis(25));
+        sleep = (sleep * 2).min(WAIT_POLL_MAX);
     }
 }
 
@@ -1820,6 +1931,21 @@ mod tests {
         };
         assert_eq!(e.kind(), "program_not_allowed");
         assert!(e.to_string().contains("not on the shell allowlist"));
+        let e = ShellError::Cancelled {
+            program: "npm".into(),
+        };
+        assert_eq!(e.kind(), "cancelled");
+        assert!(e.to_string().contains("nothing ran"));
+    }
+
+    #[test]
+    fn a_cancel_token_is_shared_by_its_clones() {
+        let a = CancelToken::new();
+        let b = a.clone();
+        assert!(!a.is_cancelled() && !b.is_cancelled());
+        b.cancel();
+        assert!(a.is_cancelled() && b.is_cancelled());
+        assert!(!CancelToken::new().is_cancelled());
     }
 
     #[test]
@@ -1832,6 +1958,7 @@ mod tests {
             exit_code: Some(0),
             signal: None,
             timed_out: false,
+            cancelled: false,
             timeout_ms: 1_000,
             duration_ms: 10,
             stdout: "ok".into(),
@@ -1849,6 +1976,15 @@ mod tests {
         assert!(!report.passed());
         assert_eq!(report.to_json()["passed"], false);
         assert_eq!(report.to_json()["cleanup_error"], "scratch removal failed");
+
+        // A cancelled run never passes, even with exit code 0 and clean cleanup.
+        let cancelled = RunReport {
+            cleanup_error: None,
+            cancelled: true,
+            ..report
+        };
+        assert!(!cancelled.passed());
+        assert_eq!(cancelled.to_json()["cancelled"], true);
     }
 
     #[cfg(unix)]
