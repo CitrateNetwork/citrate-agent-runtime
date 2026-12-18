@@ -265,6 +265,127 @@ async fn a_core_tool_the_app_never_answers_times_out_as_a_tool_error() {
     assert!(tr["content"].as_str().unwrap().contains("did not answer"));
 }
 
+/// D6 (0.6.3): in a session opened by the HIC-aware app, a core-hosted call has no deadline in
+/// the sidecar: core answers unwatched sessions itself, so a call still open here is one a member
+/// is looking at (an approval card), and the run waits for it instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_hic_aware_session_waits_for_the_app_past_the_old_deadline() {
+    let st = state_with(
+        vec![tc("c1", "node_status"), AssistantTurn::text("done")],
+        Duration::from_millis(300),
+    );
+    let id = create_with(&st, taint_body(Some(true))).await;
+    say(&st, &id, "status").await;
+    wait_for(&st, &id, "tool_call").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let s = post_result(
+        &st,
+        &id,
+        serde_json::json!({"callId": "c1", "status": "ok", "content": "height 7"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "the call was still waiting for the app");
+    let evs = wait_for(&st, &id, "done").await;
+    let tr = evs.iter().find(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!(tr["status"], "ok", "{tr}");
+}
+
+/// A failed assertion must not leave a waiting core call hanging the test run.
+struct StopAllOnDrop(Arc<sessions::SessionManager>);
+impl Drop for StopAllOnDrop {
+    fn drop(&mut self) {
+        self.0.stop_all();
+    }
+}
+
+/// D6 (0.6.3, review of #166): a core-hosted call that waits past the notice threshold counts in
+/// `waitingForMember` and stays listed in `pendingCoreCalls`, so a view that lost it can find it
+/// and answer it; the answer still completes the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_waiting_core_call_is_counted_and_can_still_be_answered() {
+    let script: Arc<dyn LlmClient> = Arc::new(Script(Mutex::new(vec![
+        tc("c1", "node_status"),
+        AssistantTurn::text("done"),
+    ])));
+    let sessions = Arc::new(
+        sessions::SessionManager::new(
+            Arc::new(move |_ep: &sessions::LlmEndpoint| script.clone()),
+            Duration::from_millis(300),
+        )
+        .with_core_notice_after(Duration::from_millis(200)),
+    );
+    let st = Arc::new(AppState {
+        estop: EmergencyStop::new(),
+        queue: Arc::new(ApprovalQueue::new()),
+        skills: vec![],
+        dispatch: None,
+        bearer: BEARER.to_string(),
+        run_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SKILLS)),
+        sessions,
+    });
+    let _stop = StopAllOnDrop(st.sessions.clone());
+    let id = create_with(&st, taint_body(Some(true))).await;
+    let listed = |st: Arc<AppState>, id: String| async move {
+        let r = app(st)
+            .oneshot(req("GET", "/sessions", serde_json::Value::Null, true))
+            .await
+            .unwrap();
+        json(r).await["sessions"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["id"] == id.as_str()).cloned())
+            .unwrap_or_default()
+    };
+    say(&st, &id, "status").await;
+    wait_for(&st, &id, "tool_call").await;
+    let fresh = listed(st.clone(), id.clone()).await;
+    assert_eq!(
+        fresh["waitingForMember"], 0,
+        "a fresh call is not yet a wait: {fresh}"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let late = listed(st.clone(), id.clone()).await;
+    assert_eq!(late["waitingForMember"], 1, "{late}");
+    assert_eq!(
+        late["pendingCoreCalls"],
+        serde_json::json!(["c1"]),
+        "{late}"
+    );
+    let s = post_result(
+        &st,
+        &id,
+        serde_json::json!({"callId": "c1", "status": "ok", "content": "height 7"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let evs = wait_for(&st, &id, "done").await;
+    let tr = evs.iter().find(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!(tr["status"], "ok", "{tr}");
+    let after = listed(st.clone(), id.clone()).await;
+    assert_eq!(after["waitingForMember"], 0, "{after}");
+}
+
+/// D5/D6 (0.6.3, review of #166): a scheduled daemon run is opened HIC-aware but nobody watches
+/// it, so its core-hosted calls keep the deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_run_keeps_the_core_call_deadline() {
+    let st = state_with(
+        vec![tc("c1", "node_status"), AssistantTurn::text("ok")],
+        Duration::from_millis(300),
+    );
+    let mut body = taint_body(Some(true));
+    body["unattended"] = serde_json::json!(true);
+    let _stop = StopAllOnDrop(st.sessions.clone());
+    let id = create_with(&st, body).await;
+    say(&st, &id, "status").await;
+    let evs = wait_for(&st, &id, "done").await;
+    let tr = evs.iter().find(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!(tr["status"], "error", "{tr}");
+    assert!(
+        tr["content"].as_str().unwrap().contains("did not answer"),
+        "{tr}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_a_session_releases_a_waiting_tool_and_ends_the_turn() {
     let call = ToolCall {

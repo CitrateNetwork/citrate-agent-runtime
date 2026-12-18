@@ -13,8 +13,11 @@
 //!   warnings; the sidecar never opens it. On an allow, core opens it in the system browser.
 //!
 //! A decision must carry the subject that was shown (the arguments, or the URL); otherwise it is
-//! refused and changes nothing. No decision within [`MCP_APPROVAL_TIMEOUT`], or a session stop,
-//! declines. There is no automatic path. Nothing here signs or holds a key (Rule 3).
+//! refused and changes nothing. A decline or a session stop declines. Owner decision D6 (0.6.3):
+//! a `tool_call` card with no decision waits (the run is parked, not declined) until the member
+//! answers or the session stops. An `open_url` card still declines after [`OPEN_URL_TIMEOUT`],
+//! because the server's own call that asked for it has a deadline of its own. There is no
+//! automatic path. Nothing here signs or holds a key (Rule 3).
 
 use citrate_agent_loop::StopFlag;
 use citrate_agent_mcp_host::{CallApproval, ElicitAction, McpApprover, UrlElicitation};
@@ -22,8 +25,8 @@ use serde::Serialize;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a card waits for the member before it is declined.
-pub const MCP_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long an `open_url` card waits for the member before it is declined.
+pub const OPEN_URL_TIMEOUT: Duration = Duration::from_secs(300);
 /// At most this many cards wait at once per session.
 pub const MAX_WAITING: usize = 8;
 
@@ -59,8 +62,11 @@ pub struct McpPending {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url_host: Option<String>,
     pub warnings: Vec<String>,
-    /// Seconds left before it is declined for want of a decision.
+    /// Seconds left before it is declined for want of a decision; 0 when [`Self::parked`].
     pub expires_in_secs: u64,
+    /// D6: true when the card has no deadline and waits until the member decides or the session
+    /// stops.
+    pub parked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -74,7 +80,8 @@ pub struct Hints {
 
 struct Waiting {
     view: McpPending,
-    deadline: Instant,
+    /// `None`: parked, no deadline (D6).
+    deadline: Option<Instant>,
     answer: Option<bool>,
 }
 
@@ -88,21 +95,33 @@ struct Inner {
 pub struct McpApprovals {
     inner: Mutex<Inner>,
     cv: Condvar,
-    timeout: Duration,
+    /// `None` (production, D6): a `tool_call` card waits until the member decides or the
+    /// session stops.
+    timeout: Option<Duration>,
+    /// How long an `open_url` card waits.
+    url_timeout: Duration,
 }
 
 impl Default for McpApprovals {
+    /// D6: `tool_call` cards park with no deadline; `open_url` cards keep [`OPEN_URL_TIMEOUT`].
     fn default() -> Self {
-        Self::new(MCP_APPROVAL_TIMEOUT)
+        McpApprovals {
+            inner: Mutex::new(Inner::default()),
+            cv: Condvar::new(),
+            timeout: None,
+            url_timeout: OPEN_URL_TIMEOUT,
+        }
     }
 }
 
 impl McpApprovals {
+    /// Every card is declined when `timeout` passes with no decision (tests and callers that
+    /// cannot park).
     pub fn new(timeout: Duration) -> Self {
         McpApprovals {
-            inner: Mutex::new(Inner::default()),
-            cv: Condvar::new(),
-            timeout,
+            timeout: Some(timeout),
+            url_timeout: timeout,
+            ..Self::default()
         }
     }
 
@@ -119,7 +138,9 @@ impl McpApprovals {
             .filter(|w| w.answer.is_none())
             .map(|w| {
                 let mut v = w.view.clone();
-                v.expires_in_secs = w.deadline.saturating_duration_since(now).as_secs();
+                v.expires_in_secs = w
+                    .deadline
+                    .map_or(0, |d| d.saturating_duration_since(now).as_secs());
                 v
             })
             .collect()
@@ -154,10 +175,15 @@ impl McpApprovals {
         Ok(())
     }
 
-    /// Park `view` until the member decides, it expires, or the session stops. `Ok(())` only for
-    /// an explicit allow.
-    fn request(&self, mut view: McpPending, stop: &StopFlag) -> Result<(), String> {
-        let deadline = Instant::now() + self.timeout;
+    /// Park `view` until the member decides, `limit` passes (when there is one), or the session
+    /// stops. `Ok(())` only for an explicit allow.
+    fn request(
+        &self,
+        mut view: McpPending,
+        limit: Option<Duration>,
+        stop: &StopFlag,
+    ) -> Result<(), String> {
+        let deadline = limit.map(|t| Instant::now() + t);
         let mut g = self.lock();
         if g.waiting.iter().filter(|w| w.answer.is_none()).count() >= MAX_WAITING {
             return Err("too many requests are already waiting for the member".to_string());
@@ -165,7 +191,8 @@ impl McpApprovals {
         g.next += 1;
         let id = format!("mcp-{}", g.next);
         view.id = id.clone();
-        view.expires_in_secs = self.timeout.as_secs();
+        view.expires_in_secs = limit.map_or(0, |t| t.as_secs());
+        view.parked = limit.is_none();
         g.waiting.push(Waiting {
             view,
             deadline,
@@ -188,13 +215,16 @@ impl McpApprovals {
                 break Err("the session was stopped before the member decided".to_string());
             }
             let now = Instant::now();
-            if now >= deadline {
-                break Err(format!(
-                    "no decision within {}s, so it was declined",
-                    self.timeout.as_secs()
-                ));
+            let mut wait = Duration::from_millis(100);
+            if let Some(deadline) = deadline {
+                if now >= deadline {
+                    break Err(format!(
+                        "no decision within {}s, so it was declined",
+                        limit.map_or(0, |t| t.as_secs())
+                    ));
+                }
+                wait = wait.min(deadline - now);
             }
-            let wait = (deadline - now).min(Duration::from_millis(100));
             g = match self.cv.wait_timeout(g, wait) {
                 Ok((guard, _)) => guard,
                 Err(p) => p.into_inner().0,
@@ -228,8 +258,9 @@ impl McpApprover for McpApprovals {
             url_host: None,
             warnings: Vec::new(),
             expires_in_secs: 0,
+            parked: false,
         };
-        self.request(view, stop)
+        self.request(view, self.timeout, stop)
     }
 
     fn open_url(&self, call_id: &str, req: &UrlElicitation, stop: &StopFlag) -> ElicitAction {
@@ -249,8 +280,9 @@ impl McpApprover for McpApprovals {
             url_host: Some(req.host.clone()),
             warnings: req.warnings.clone(),
             expires_in_secs: 0,
+            parked: false,
         };
-        match self.request(view, stop) {
+        match self.request(view, Some(self.url_timeout), stop) {
             Ok(()) => ElicitAction::Accept,
             Err(_) if stop.is_stopped() => ElicitAction::Cancel,
             Err(_) => ElicitAction::Decline,
@@ -350,5 +382,46 @@ mod tests {
             a.decide(&card.id, allow, &card.subject).expect("decide");
             assert_eq!(t.join().expect("join"), want);
         }
+    }
+
+    /// D6 (0.6.3): an effectful MCP call's card waits with no deadline and releases on the
+    /// member's answer; an `open_url` card still counts down (its server's call has a deadline).
+    #[test]
+    fn a_call_card_parks_and_a_url_card_counts_down() {
+        let a = Arc::new(McpApprovals::default());
+        let a2 = a.clone();
+        let t = std::thread::spawn(move || a2.approve_call(&call_req(), &StopFlag::default()));
+        let card = wait_for_card(&a);
+        assert!(card.parked, "{card:?}");
+        assert_eq!(card.expires_in_secs, 0);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            a.pending().len(),
+            1,
+            "a parked card is never declined for want of a decision"
+        );
+        assert!(!t.is_finished());
+        a.decide(&card.id, true, &card.subject).expect("decide");
+        assert_eq!(t.join().expect("join"), Ok(()));
+        let j = serde_json::to_value(&card).expect("json");
+        assert_eq!(j["parked"], true);
+
+        let req = UrlElicitation {
+            server: "web".into(),
+            tool: "connect".into(),
+            message: "Connect".into(),
+            url: "https://auth.example.com/c".into(),
+            host: "auth.example.com".into(),
+            warnings: vec![],
+        };
+        let a2 = a.clone();
+        let stop = StopFlag::default();
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || a2.open_url("c9", &req, &s2));
+        let card = wait_for_card(&a);
+        assert!(!card.parked);
+        assert!(card.expires_in_secs > 0 && card.expires_in_secs <= OPEN_URL_TIMEOUT.as_secs());
+        stop.stop();
+        assert_eq!(t.join().expect("join"), ElicitAction::Cancel);
     }
 }
