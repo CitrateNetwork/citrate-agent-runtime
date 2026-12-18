@@ -596,3 +596,84 @@ async fn closing_a_session_releases_its_parked_card() {
         "a card released by a close never runs its action"
     );
 }
+
+/// D5/D6 (0.6.3, review of #166): with the production setting (no limit), a card parks only in a
+/// session a member is watched for (HIC-aware, not a scheduled daemon run). A client that is not
+/// HIC-aware and a daemon run keep the old 300 s limit, for command cards and action cards.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_watched_session_parks_its_cards() {
+    async fn first_card(
+        fx: &Fx,
+        hic_aware: bool,
+        unattended: bool,
+        turn: AssistantTurn,
+        route: &str,
+    ) -> serde_json::Value {
+        let mut cfg = shell_open();
+        cfg.approval_timeout = None;
+        let mgr = Arc::new(manager_with(
+            fx,
+            vec![turn, AssistantTurn::text("ok")],
+            Some(cfg),
+        ));
+        let _stop = StopAllOnDrop(mgr.clone());
+        let mut req = create_req(fx.rw_doc(), hic_aware);
+        req.unattended = unattended;
+        let id = mgr.create(req).expect("session");
+        let app = app_for(mgr.clone());
+        mgr.send(&id, "go".into(), None).expect("send");
+        for _ in 0..500 {
+            let (_, b) = send(
+                &app,
+                "GET",
+                &format!("/sessions/{id}/{route}/pending"),
+                None,
+            )
+            .await;
+            if let Some(c) = b["pending"].as_array().and_then(|a| a.first()).cloned() {
+                return c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no {route} card (hic_aware {hic_aware}, unattended {unattended})");
+    }
+    let fx = Fx::new("taint-who-parks");
+    let proj = fx.proj();
+    let unwatched = crate::action_approvals::UNWATCHED_APPROVAL_TIMEOUT.as_secs();
+    for (hic_aware, unattended, parked) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let c = first_card(
+            &fx,
+            hic_aware,
+            unattended,
+            AssistantTurn::tools(vec![shell("c1", &["echo", "x"], &proj)]),
+            "shell",
+        )
+        .await;
+        assert_eq!(
+            c["parked"], parked,
+            "shell, hic_aware {hic_aware}, unattended {unattended}: {c}"
+        );
+        let left = c["expiresInSecs"].as_u64().unwrap_or(0);
+        if parked {
+            assert_eq!(left, 0, "{c}");
+        } else {
+            assert!(left > 0 && left <= unwatched, "{c}");
+        }
+    }
+    // A daemon run starts tainted, so its write asks on an action card: limited, not parked.
+    let c = first_card(
+        &fx,
+        true,
+        true,
+        AssistantTurn::tools(vec![fs_write("c1", &proj.join("d.txt"), "D")]),
+        "approvals",
+    )
+    .await;
+    assert_eq!(c["parked"], false, "{c}");
+    let left = c["expiresInSecs"].as_u64().unwrap_or(0);
+    assert!(left > 0 && left <= unwatched, "{c}");
+}

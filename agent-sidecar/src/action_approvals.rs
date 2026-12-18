@@ -31,6 +31,9 @@ use serde::Serialize;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// D6 (0.6.3): how long a card waits in a session nobody is watching for it (a client that is not
+/// HIC-aware, or a scheduled daemon run, D5): it is declined after this, as before 0.6.3.
+pub const UNWATCHED_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// At most this many cards wait at once per session.
 pub const MAX_WAITING: usize = 8;
 /// Longest summary line on a card.
@@ -397,7 +400,7 @@ mod tests {
         let card = wait_for_card(&a);
         assert!(card.parked, "{card:?}");
         assert_eq!(card.expires_in_secs, 0);
-        // Longer than the limited queue below takes to decline: still waiting.
+        // Well past the 150 ms a limited queue declines in (see the test above): still waiting.
         std::thread::sleep(Duration::from_millis(400));
         let still = a.pending();
         assert_eq!(

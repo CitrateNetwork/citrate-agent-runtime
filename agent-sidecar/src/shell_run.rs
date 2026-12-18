@@ -424,6 +424,13 @@ impl ShellRunSession {
         self
     }
 
+    /// D6 (0.6.3): this session's own limit on a card (`None` parks it; the session decides,
+    /// from whether a member is watched for its cards).
+    pub fn with_approval_timeout(mut self, t: Option<Duration>) -> Self {
+        self.approval_timeout = t;
+        self
+    }
+
     pub fn approvals(&self) -> &Arc<ShellApprovals> {
         &self.approvals
     }

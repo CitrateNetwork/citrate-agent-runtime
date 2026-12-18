@@ -648,6 +648,10 @@ pub struct Session {
     steer: SteerInbox,
     busy: AtomicBool,
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<ToolOutcome>>>>,
+    /// D6: when each core-hosted call still waiting was registered.
+    core_started: Arc<Mutex<HashMap<String, Instant>>>,
+    /// D6: a core-hosted call waiting longer than this counts in `waitingForMember`.
+    core_notice_after: Duration,
     /// HUP-S3.2: present when this session was opened with skills (it then offers `skill_load`).
     /// HUP-S3.4: refreshed when the manager reloads its library (see [`LiveSkills`]).
     skills: Option<Arc<LiveSkills>>,
@@ -898,11 +902,24 @@ impl Session {
         }
     }
 
-    /// D6: how many of this session's own approval cards are waiting for the member.
+    /// D6: how many things in this session wait for the member: its own approval cards (action,
+    /// `shell_run`, MCP) plus core-hosted calls that have waited longer than
+    /// [`CORE_CALL_NOTICE_AFTER`] (an approval card core shows, or a call a view lost).
     pub fn waiting_for_member(&self) -> usize {
+        let now = Instant::now();
+        let core = self
+            .core_started
+            .lock()
+            .map(|s| {
+                s.values()
+                    .filter(|t| now.saturating_duration_since(**t) >= self.core_notice_after)
+                    .count()
+            })
+            .unwrap_or(0);
         self.action_pending().map_or(0, |v| v.len())
             + self.shell_pending().map_or(0, |v| v.len())
             + self.mcp_pending().map_or(0, |v| v.len())
+            + core
     }
 
     /// Long-poll: return new events as soon as there are any, or after `wait` with none.
@@ -1006,14 +1023,28 @@ impl EventSink for SessionSink {
     }
 }
 
+/// D6 (0.6.3): a core-hosted call that has waited this long counts in `waitingForMember`. Core
+/// answers calls of unwatched sessions within a second and ordinary calls of a watched one at
+/// once, so a call older than this is waiting on the member (or was lost by a view). Matches
+/// core's view lease (`hermes_headless::VIEW_LEASE`).
+pub const CORE_CALL_NOTICE_AFTER: Duration = Duration::from_secs(30);
+
 /// Executes core-hosted tools by waiting for citrate-core to post the result.
 struct CoreHost {
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<ToolOutcome>>>>,
-    /// `None` for an HIC-aware session (owner decision D6, 0.6.3): the call waits until core
-    /// answers or the session stops. Core answers every call of a session its view is not
-    /// watching at once (its headless dispatcher), so only a call a member is looking at, such as
-    /// an approval card, waits; that wait is the parked run. `Some` for other clients.
+    /// `None` for an HIC-aware session that is not a scheduled daemon run (owner decision D6,
+    /// 0.6.3): the call waits until core answers or the session stops, never declined for time.
+    /// Core answers every call of a session its view is not watching at once (its headless
+    /// dispatcher), so a call that waits long is one a member is looking at, such as an approval
+    /// card: that wait is the parked run. Recovery when the view loses a call (a reload, a crash):
+    /// the call stays listed in `pendingCoreCalls` (`GET /sessions`, the events page) and core may
+    /// post its result at any time (`POST /sessions/:id/tool_results`); one waiting longer than
+    /// [`CORE_CALL_NOTICE_AFTER`] counts in `waitingForMember`, so the session holding its slot is
+    /// shown to the member; Stop releases it. `Some` (the old deadline) for other clients and
+    /// daemon runs (D5).
     deadline: Option<Duration>,
+    /// When each waiting call was registered (for `waitingForMember`).
+    started: Arc<Mutex<HashMap<String, Instant>>>,
     stop: StopFlag,
     /// Core promised to route `hic: "required"` calls to a person (see `CreateSessionReq`).
     hic_aware: bool,
@@ -1028,6 +1059,9 @@ impl CoreHost {
         let (tx, rx) = mpsc::channel();
         let mut p = self.pending.lock().ok()?;
         p.insert(call.id.clone(), tx);
+        if let Ok(mut s) = self.started.lock() {
+            s.entry(call.id.clone()).or_insert_with(Instant::now);
+        }
         Some(rx)
     }
 }
@@ -1074,6 +1108,9 @@ impl ToolHost for CoreHost {
         };
         if let Ok(mut p) = self.pending.lock() {
             p.remove(&call.id);
+        }
+        if let Ok(mut s) = self.started.lock() {
+            s.remove(&call.id);
         }
         outcome
     }
@@ -1296,6 +1333,8 @@ pub struct SessionManager {
     tokenizer_factory: Option<TokenizerFactory>,
     embedder_factory: Option<EmbedderFactory>,
     core_tool_deadline: Duration,
+    /// D6: see [`CORE_CALL_NOTICE_AFTER`].
+    core_notice_after: Duration,
     ids: AtomicU64,
     /// HUP-S3.2: the skills library offered to new sessions. HUP-S3.4: reloaded from
     /// `skill_sources` after the member accepts a learned skill, so it joins without a sidecar
@@ -1352,6 +1391,7 @@ impl SessionManager {
             tokenizer_factory: None,
             embedder_factory: None,
             core_tool_deadline,
+            core_notice_after: CORE_CALL_NOTICE_AFTER,
             ids: AtomicU64::new(0),
             skills: RwLock::new(None),
             skill_sources: Vec::new(),
@@ -1382,6 +1422,12 @@ impl SessionManager {
     }
 
     /// core#681: the citrate-core executable core's node MCP server runs as (tests).
+    /// D6: count a core-hosted call in `waitingForMember` after it has waited this long (tests).
+    pub fn with_core_notice_after(mut self, after: Duration) -> Self {
+        self.core_notice_after = after;
+        self
+    }
+
     pub fn with_core_exe(mut self, exe: impl Into<std::path::PathBuf>) -> Self {
         self.core_exe = Some(exe.into());
         self
@@ -1876,10 +1922,25 @@ impl SessionManager {
             specs.extend(offered);
         }
         // HUP-S4.1: MCP approval cards only for a client that shows `hic: required` to a person.
-        let mcp_approvals = (mcp_on && req.hic_aware)
-            .then(|| Arc::new(crate::mcp_approvals::McpApprovals::default()));
+        // D6 (0.6.3): cards park with no deadline only where a member is watched for them (an
+        // HIC-aware client, not a scheduled daemon run, D5); elsewhere they keep the old limit.
+        let parks = req.hic_aware && !req.unattended;
+        let limit = crate::action_approvals::UNWATCHED_APPROVAL_TIMEOUT;
+        let mcp_approvals = (mcp_on && req.hic_aware).then(|| {
+            Arc::new(if parks {
+                crate::mcp_approvals::McpApprovals::default()
+            } else {
+                crate::mcp_approvals::McpApprovals::new(limit)
+            })
+        });
         // HGW-1: action cards only for a client that shows `hic: required` to a person.
-        let actions = req.hic_aware.then(|| Arc::new(ActionApprovals::default()));
+        let actions = req.hic_aware.then(|| {
+            Arc::new(if parks {
+                ActionApprovals::default()
+            } else {
+                ActionApprovals::new(limit)
+            })
+        });
         if self.browser.is_some() && host_sets.allows(HostSet::WebBrowse) {
             if let Some(t) = specs.iter().find(|t| browser_tools::handles(&t.name)) {
                 return Err(SessionError::Invalid(format!(
@@ -1983,7 +2044,15 @@ impl SessionManager {
                         .with_opt_ins(&req.auto_approve_opt_ins)
                         .map_err(SessionError::Invalid)?
                         .with_hic(hic)
-                        .with_records(self.records.clone()),
+                        .with_records(self.records.clone())
+                        .with_approval_timeout(if req.hic_aware && !req.unattended {
+                            cfg.approval_timeout
+                        } else {
+                            Some(
+                                cfg.approval_timeout
+                                    .unwrap_or(crate::action_approvals::UNWATCHED_APPROVAL_TIMEOUT),
+                            )
+                        }),
                 ))
             }
             _ => None,
@@ -2157,6 +2226,8 @@ impl SessionManager {
             steer: SteerInbox::default(),
             busy: AtomicBool::new(false),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            core_started: Arc::new(Mutex::new(HashMap::new())),
+            core_notice_after: self.core_notice_after,
             skills,
             toolchain,
             toolchain_reports,
@@ -2276,7 +2347,8 @@ impl SessionManager {
     ) -> ToolRegistry {
         let core = Arc::new(CoreHost {
             pending: session.pending.clone(),
-            deadline: (!session.hic_aware).then_some(self.core_tool_deadline),
+            deadline: (!session.hic_aware || session.unattended).then_some(self.core_tool_deadline),
+            started: session.core_started.clone(),
             stop: session.stop.clone(),
             hic_aware: session.hic_aware,
             armed: Mutex::new(HashMap::new()),
