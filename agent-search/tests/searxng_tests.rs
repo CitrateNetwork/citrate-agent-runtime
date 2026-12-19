@@ -448,13 +448,13 @@ fn a_searxng_installed_after_hermes_started_is_used_without_a_restart() {
         sup.search("q", 3).unwrap_err(),
         SearchError::SettingUp(_)
     ));
-    // Core commits the install while the sidecar keeps running.
-    std::fs::copy(fixture(), &program).unwrap();
+    // Core commits the install while the sidecar keeps running. A link, not a fresh copy: an
+    // executable written by this multi-threaded test process can still be open in a child that
+    // another test forked, and exec then fails with "text file busy".
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::os::unix::fs::symlink(fixture(), &program).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(fixture(), &program).unwrap();
     let hits = sup.search("lemon drops", 3).unwrap();
     assert!(!hits.is_empty());
     sup.shutdown();
