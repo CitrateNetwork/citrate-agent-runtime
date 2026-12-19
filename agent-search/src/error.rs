@@ -1,5 +1,8 @@
 //! Errors. Messages are coarse: they never carry a key, a request body, or page content.
 
+/// What a search says while citrate-core is still installing SearXNG (0.6.4, owner wording).
+pub const SETTING_UP: &str = "Setting up web search on this computer, about a minute";
+
 /// Why a search or read did not produce content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchError {
@@ -19,6 +22,10 @@ pub enum SearchError {
     UnsupportedContent(String),
     /// No SearXNG is installed or configured.
     NotInstalled(String),
+    /// 0.6.4: SearXNG is being installed on this computer by citrate-core (its detail).
+    SettingUp(String),
+    /// 0.6.4: citrate-core could not set SearXNG up yet; its own plain sentence.
+    SetupFailed(String),
     /// SearXNG is configured but could not be started or queried.
     Unavailable(String),
     /// The response could not be understood.
@@ -41,6 +48,8 @@ impl std::fmt::Display for SearchError {
                 )
             }
             SearchError::NotInstalled(m) => write!(f, "web search is not installed: {m}"),
+            SearchError::SettingUp(_) => write!(f, "{SETTING_UP}"),
+            SearchError::SetupFailed(m) => write!(f, "{m}"),
             SearchError::Unavailable(m) => write!(f, "web search is unavailable: {m}"),
             SearchError::BadResponse(m) => write!(f, "unexpected response: {m}"),
         }

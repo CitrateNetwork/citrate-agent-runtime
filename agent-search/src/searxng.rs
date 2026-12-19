@@ -3,7 +3,13 @@
 //!
 //! - **Install path.** `program` is the `searxng-run` entry point (or a virtualenv directory that
 //!   holds `bin/searxng-run`). A missing program is reported as "not installed"; nothing is
-//!   downloaded or installed here (bundling is HUP-S5.5).
+//!   downloaded or installed here. The path is checked again on every search, so a SearXNG that
+//!   citrate-core finishes installing while Hermes runs is used without a restart (0.6.4).
+//! - **Setup status (0.6.4).** citrate-core installs SearXNG on the member's computer in the
+//!   background and names its status file in `setup_status` (`{"state": "installing" | "failed" |
+//!   "ready" | "unsupported", "detail": "..."}`). While the program is missing and that file says
+//!   `installing`, a search reports [`SearchError::SettingUp`] ("Setting up web search, about a
+//!   minute") instead of "not installed"; `failed` or `unsupported` report core's own sentence.
 //! - **Settings.** A private `settings.yml` (mode 0600 on unix) is generated in `data_dir` on each
 //!   start: bind 127.0.0.1 on a free port, a fresh random `secret_key`, the bot limiter and public
 //!   instance mode off, image proxy off, JSON output on. SearXNG reads it via
@@ -72,6 +78,8 @@ pub struct SearxngConfig {
     /// The only engines SearXNG loads (see the module notes). Names failing [`engine_name_ok`]
     /// are left out of the settings.
     pub engines: Vec<String>,
+    /// 0.6.4: citrate-core's on-device setup status file (see the module notes), if any.
+    pub setup_status: Option<PathBuf>,
 }
 
 impl SearxngConfig {
@@ -85,6 +93,7 @@ impl SearxngConfig {
             query_timeout: Duration::from_secs(12),
             max_starts: 3,
             engines: DEFAULT_ENGINES.iter().map(|e| e.to_string()).collect(),
+            setup_status: None,
         }
     }
 }
@@ -103,6 +112,8 @@ pub struct SearchHit {
 pub enum SearxngState {
     /// No SearXNG is installed or configured.
     NotInstalled(String),
+    /// 0.6.4: not installed yet; citrate-core is setting it up on this computer.
+    SettingUp(String),
     /// Installed, not running (starts on the next search).
     Idle,
     Running {
@@ -127,8 +138,37 @@ struct Inner {
 /// Owns at most one SearXNG child.
 pub struct SearxngSupervisor {
     cfg: Option<SearxngConfig>,
-    program: Result<PathBuf, String>,
     inner: Mutex<Inner>,
+}
+
+/// What citrate-core's setup status file says, when it names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupReport {
+    Installing(String),
+    Failed(String),
+}
+
+/// Read citrate-core's on-device setup status (at most 64 KiB; `detail` clipped to one line).
+pub fn read_setup_status(path: &Path) -> Option<SetupReport> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let detail = clip(
+        v.get("detail")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        300,
+    );
+    match v.get("state").and_then(serde_json::Value::as_str)? {
+        "installing" => Some(SetupReport::Installing(detail)),
+        "failed" | "unsupported" if !detail.is_empty() => Some(SetupReport::Failed(detail)),
+        _ => None,
+    }
 }
 
 impl std::fmt::Debug for SearxngSupervisor {
@@ -337,13 +377,8 @@ pub fn parse_search_results(body: &str, max: usize) -> Result<Vec<SearchHit>, Se
 impl SearxngSupervisor {
     /// `None` = search not configured (every search reports "not installed").
     pub fn new(cfg: Option<SearxngConfig>) -> Self {
-        let program = match &cfg {
-            None => Err("no SearXNG install is configured".to_string()),
-            Some(c) => resolve_program(&c.program),
-        };
         SearxngSupervisor {
             cfg,
-            program,
             inner: Mutex::new(Inner {
                 running: None,
                 failed_starts: 0,
@@ -352,9 +387,27 @@ impl SearxngSupervisor {
         }
     }
 
+    /// The program, checked now (a stat): a SearXNG installed after Hermes started is found.
+    fn program(&self) -> Result<PathBuf, SearchError> {
+        let cfg = self
+            .cfg
+            .as_ref()
+            .ok_or_else(|| SearchError::NotInstalled("no SearXNG install is configured".into()))?;
+        resolve_program(&cfg.program).map_err(|why| {
+            match cfg.setup_status.as_deref().and_then(read_setup_status) {
+                Some(SetupReport::Installing(d)) => SearchError::SettingUp(d),
+                Some(SetupReport::Failed(d)) => SearchError::SetupFailed(d),
+                None => SearchError::NotInstalled(why),
+            }
+        })
+    }
+
     pub fn state(&self) -> SearxngState {
-        if let Err(why) = &self.program {
-            return SearxngState::NotInstalled(why.clone());
+        match self.program() {
+            Ok(_) => {}
+            Err(SearchError::SettingUp(d)) => return SearxngState::SettingUp(d),
+            Err(SearchError::NotInstalled(why)) => return SearxngState::NotInstalled(why),
+            Err(e) => return SearxngState::NotInstalled(e.to_string()),
         }
         let Ok(mut inner) = self.inner.lock() else {
             return SearxngState::GaveUp("internal state unavailable".into());
@@ -425,6 +478,17 @@ impl SearxngSupervisor {
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
         }
+        // Windows: Python's sockets and random numbers need the system folder, and its temp
+        // folder must be writable (0.6.4; the scrubbed environment has neither otherwise).
+        #[cfg(windows)]
+        {
+            for k in ["SystemRoot", "WINDIR"] {
+                if let Some(v) = std::env::var_os(k) {
+                    cmd.env(k, v);
+                }
+            }
+            cmd.env("TEMP", &cfg.data_dir).env("TMP", &cfg.data_dir);
+        }
         let mut child = cmd.spawn().map_err(|_| "SearXNG could not be started")?;
         let deadline = Instant::now() + cfg.start_timeout;
         loop {
@@ -444,10 +508,8 @@ impl SearxngSupervisor {
 
     /// The port of a healthy SearXNG, starting it if needed.
     fn ensure_running(&self) -> Result<u16, SearchError> {
-        let program = self
-            .program
-            .as_ref()
-            .map_err(|why| SearchError::NotInstalled(why.clone()))?;
+        let program = self.program()?;
+        let program = program.as_path();
         let cfg = self
             .cfg
             .as_ref()

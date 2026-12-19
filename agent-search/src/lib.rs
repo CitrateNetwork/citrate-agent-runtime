@@ -25,7 +25,7 @@ mod host;
 mod net;
 mod searxng;
 
-pub use error::SearchError;
+pub use error::{SearchError, SETTING_UP};
 pub use extract::{extract_markdown, Extracted};
 pub use fetch::{read_url, JinaReader, ReadPage, ReadUrlConfig, ReaderBackend, ReaderKind};
 pub use host::{
@@ -34,6 +34,6 @@ pub use host::{
 };
 pub use net::{is_public_ip, JINA_DEFAULT_ENDPOINT};
 pub use searxng::{
-    engine_name_ok, parse_search_results, SearchHit, SearxngConfig, SearxngState,
-    SearxngSupervisor, DEFAULT_ENGINES, MAX_ENGINES,
+    engine_name_ok, parse_search_results, read_setup_status, SearchHit, SearxngConfig,
+    SearxngState, SearxngSupervisor, SetupReport, DEFAULT_ENGINES, MAX_ENGINES,
 };

@@ -7,6 +7,7 @@
 //! | `CITRATE_HERMES_SEARXNG`         | absolute path of `searxng-run` (or its virtualenv); unset = search "not installed" |
 //! | `CITRATE_HERMES_SEARXNG_DATA`    | absolute folder for SearXNG's generated settings and log        |
 //! | `CITRATE_HERMES_SEARXNG_ENGINES` | comma-separated engines SearXNG may load; unset = the default list, empty = none |
+//! | `CITRATE_HERMES_SEARXNG_SETUP`   | absolute path of citrate-core's on-device setup status file (0.6.4): while it says `installing`, web_search says "Setting up web search" |
 //! | `CITRATE_HERMES_READER`          | `jina` opts in to the Jina Reader; anything else = local reading |
 //! | `CITRATE_HERMES_JINA_ENDPOINT`   | Jina Reader base URL (https), default `https://r.jina.ai/`      |
 //! | `CITRATE_HERMES_JINA_KEY_FILE`   | file holding a Jina API key (optional)                          |
@@ -26,6 +27,7 @@ pub const SEARCH_ENV: &str = "CITRATE_HERMES_SEARCH";
 pub const SEARXNG_ENV: &str = "CITRATE_HERMES_SEARXNG";
 pub const SEARXNG_DATA_ENV: &str = "CITRATE_HERMES_SEARXNG_DATA";
 pub const SEARXNG_ENGINES_ENV: &str = "CITRATE_HERMES_SEARXNG_ENGINES";
+pub const SEARXNG_SETUP_ENV: &str = "CITRATE_HERMES_SEARXNG_SETUP";
 pub const READER_ENV: &str = "CITRATE_HERMES_READER";
 pub const JINA_ENDPOINT_ENV: &str = "CITRATE_HERMES_JINA_ENDPOINT";
 pub const JINA_KEY_FILE_ENV: &str = "CITRATE_HERMES_JINA_KEY_FILE";
@@ -75,6 +77,7 @@ pub fn search_config_from_vars(
                 std::env::temp_dir().join(format!("citrate-hermes-searxng-{}", std::process::id()))
             });
             let mut cfg = SearxngConfig::new(program, data);
+            cfg.setup_status = abs(get(SEARXNG_SETUP_ENV));
             if let Some(list) = get(SEARXNG_ENGINES_ENV) {
                 cfg.engines = engines_from(&list, notes);
             }
@@ -264,5 +267,33 @@ mod tests {
             "only the exact value opts in"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_setup_status_file_reaches_the_supervisor_only_as_an_absolute_path() {
+        let mut notes = Vec::new();
+        let cfg = search_config_from_vars(
+            vars(&[
+                (SEARCH_ENV, "1"),
+                (SEARXNG_ENV, "/c/searxng-local/abc/bin/searxng-run"),
+                (SEARXNG_SETUP_ENV, "/c/searxng-local/status.json"),
+            ]),
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.searxng.unwrap().setup_status,
+            Some(PathBuf::from("/c/searxng-local/status.json"))
+        );
+        let cfg = search_config_from_vars(
+            vars(&[
+                (SEARCH_ENV, "1"),
+                (SEARXNG_ENV, "/c/searxng-local/abc/bin/searxng-run"),
+                (SEARXNG_SETUP_ENV, "status.json"),
+            ]),
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(cfg.searxng.unwrap().setup_status, None);
     }
 }

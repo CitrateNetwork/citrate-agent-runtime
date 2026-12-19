@@ -2234,6 +2234,7 @@ async fn search_status(
     let engines = host.searxng().engines();
     let searxng = tokio::task::spawn_blocking(move || match host.searxng().state() {
         citrate_agent_search::SearxngState::NotInstalled(_) => "not_installed",
+        citrate_agent_search::SearxngState::SettingUp(_) => "setting_up",
         citrate_agent_search::SearxngState::Idle => "idle",
         citrate_agent_search::SearxngState::Running { .. } => "running",
         citrate_agent_search::SearxngState::GaveUp(_) => "failed",
