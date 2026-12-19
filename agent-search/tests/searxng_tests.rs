@@ -35,6 +35,7 @@ fn cfg(program: PathBuf, tag: &str) -> SearxngConfig {
         query_timeout: Duration::from_secs(10),
         max_starts: 3,
         engines: DEFAULT_ENGINES.iter().map(|e| e.to_string()).collect(),
+        setup_status: None,
     }
 }
 
@@ -353,5 +354,108 @@ fn the_installed_searxng_component_starts_on_loopback_with_only_the_listed_engin
     assert!(hits.is_empty(), "{hits:?}");
     let port = running_port(&sup);
     assert!(enabled_engines(port).is_empty());
+    sup.shutdown();
+}
+
+// ---- 0.6.4 (citrate-core SEARCH-064): SearXNG installed on the member's computer by core
+
+fn setup_file(tag: &str, state: &str, detail: &str) -> PathBuf {
+    let p = tmpdir(tag).join("status.json");
+    std::fs::write(
+        &p,
+        serde_json::json!({"schema": 1, "state": state, "detail": detail}).to_string(),
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn while_core_installs_searxng_the_tool_says_setting_up_not_not_installed() {
+    let mut c = cfg(
+        PathBuf::from("/nonexistent/sx/bin/searxng-run"),
+        "setting-up",
+    );
+    c.setup_status = Some(setup_file(
+        "setting-up-status",
+        "installing",
+        "Setting up web search on this computer, about a minute.",
+    ));
+    let host = SearchHost::new(SearchConfig {
+        searxng: Some(c),
+        ..SearchConfig::default()
+    });
+    assert!(matches!(host.searxng().state(), SearxngState::SettingUp(_)));
+    let ToolOutcome::Error(msg) = host.execute(&search_call("lemon drops")) else {
+        panic!("expected an error");
+    };
+    assert!(
+        msg.starts_with("Setting up web search on this computer, about a minute."),
+        "{msg}"
+    );
+    assert!(!msg.contains("not installed"), "{msg}");
+    assert!(msg.contains("Nothing was searched"), "{msg}");
+}
+
+#[test]
+fn a_failed_setup_reports_cores_own_sentence() {
+    let mut c = cfg(
+        PathBuf::from("/nonexistent/sx/bin/searxng-run"),
+        "setup-failed",
+    );
+    let sentence = "Web search could not be set up yet: a download did not finish (no internet connection, or the server did not answer). Core tries again in a minute, or press Retry in Settings, Web search.";
+    c.setup_status = Some(setup_file("setup-failed-status", "failed", sentence));
+    let host = SearchHost::new(SearchConfig {
+        searxng: Some(c),
+        ..SearchConfig::default()
+    });
+    let ToolOutcome::Error(msg) = host.execute(&search_call("x")) else {
+        panic!("expected an error");
+    };
+    assert!(msg.starts_with(sentence), "{msg}");
+    assert!(msg.contains("Nothing was searched"), "{msg}");
+}
+
+#[test]
+fn a_ready_or_unreadable_status_with_no_program_is_plain_not_installed() {
+    for (tag, body) in [
+        ("ready", r#"{"state":"ready","detail":"ok"}"#),
+        ("junk", "{not json"),
+    ] {
+        let dir = tmpdir(tag);
+        std::fs::write(dir.join("status.json"), body).unwrap();
+        let mut c = cfg(PathBuf::from("/nonexistent/sx/bin/searxng-run"), tag);
+        c.setup_status = Some(dir.join("status.json"));
+        let sup = SearxngSupervisor::new(Some(c));
+        assert!(
+            matches!(sup.state(), SearxngState::NotInstalled(_)),
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn a_searxng_installed_after_hermes_started_is_used_without_a_restart() {
+    let dir = tmpdir("late-install");
+    let program = dir.join(if cfg!(windows) {
+        "searxng-run.exe"
+    } else {
+        "searxng-run"
+    });
+    let mut c = cfg(program.clone(), "late-install-data");
+    c.setup_status = Some(setup_file("late-install-status", "installing", "x"));
+    let sup = SearxngSupervisor::new(Some(c));
+    assert!(matches!(
+        sup.search("q", 3).unwrap_err(),
+        SearchError::SettingUp(_)
+    ));
+    // Core commits the install while the sidecar keeps running.
+    std::fs::copy(fixture(), &program).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hits = sup.search("lemon drops", 3).unwrap();
+    assert!(!hits.is_empty());
     sup.shutdown();
 }
