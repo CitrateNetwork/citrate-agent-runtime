@@ -217,6 +217,18 @@ impl SearchHost {
                     "web search is not installed on this machine ({why}). Nothing was searched. read_url can still read a page whose URL is known."
                 ))
             }
+            Err(SearchError::SettingUp(_)) => {
+                return ToolOutcome::Error(format!(
+                    "{}. Nothing was searched yet: tell the member web search is being set up and will work in about a minute, or try again then. read_url can still read a page whose URL is known.",
+                    crate::error::SETTING_UP
+                ))
+            }
+            Err(SearchError::SetupFailed(detail)) => {
+                return ToolOutcome::Error(format!(
+                    "{} Nothing was searched. read_url can still read a page whose URL is known.",
+                    detail.trim_end()
+                ))
+            }
             Err(e) => return ToolOutcome::Error(format!("web_search: {e}. Nothing was searched.")),
         };
         let mut out = format!("{RESULTS_OPEN}\nquery: {}\n", defang(&one_line(&query)));

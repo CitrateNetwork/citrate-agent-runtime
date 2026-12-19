@@ -1,6 +1,6 @@
 ---
 created: 2026-10-01
-branch: hup/n4-search-decide (updated on hup/n6-web-browse and hup/n7-components-unpack-searxng, 2026-10-04)
+branch: hup/n4-search-decide (updated on hup/n6-web-browse and hup/n7-components-unpack-searxng, 2026-10-04; on feat/064-search-setting-up, 2026-12-18)
 author: Larry Klosowski + Claude Opus 5.5
 status: active
 ---
@@ -42,7 +42,15 @@ are refused as unsupported.
 ## web_search and the SearXNG supervisor
 
 - `CITRATE_HERMES_SEARXNG` names the `searxng-run` program (or a virtualenv holding
-  `bin/searxng-run`). Without it, `web_search` says "not installed" and searches nothing.
+  `bin/searxng-run`). Without it, `web_search` says "not installed" and searches nothing. The
+  path is checked again on every search (0.6.4), so a SearXNG that citrate-core installs while
+  Hermes runs is used without a restart.
+- `CITRATE_HERMES_SEARXNG_SETUP` (0.6.4) names citrate-core's on-device setup status file
+  (`{"state": "installing" | "failed" | "ready" | "unsupported", "detail": "..."}`, read up to
+  64 KiB). While the program is still missing and the file says `installing`, `web_search`
+  answers "Setting up web search on this computer, about a minute. Nothing was searched yet..."
+  and `/search/status` reports `setting_up`; `failed` or `unsupported` answer with core's own
+  sentence. citrate-core's design: `docs/SEARXNG_ON_DEVICE_INSTALL.md` in citrate-core.
   Installing or bundling SearXNG is HUP-S5.5.
 - On the first search the supervisor writes a private `settings.yml` (0600) with a fresh random
   secret, binds 127.0.0.1 on a free port, turns the limiter, public-instance mode and image proxy
