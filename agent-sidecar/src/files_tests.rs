@@ -1216,3 +1216,126 @@ fn delete_and_rename_refuse_a_folder_reached_through_a_link() {
     assert!(real.join("a.txt").exists());
     let _ = std::fs::remove_dir_all(&s);
 }
+
+// ---- HERMES-TOOLS-066: a tool call the model wrote as text, end to end ------------------------
+
+/// The model server as the 0.6.5 app met it: llama-server's own SSE stream, in which the bundled
+/// Gemma 4 model's tool call arrived as plain `content` (it did not open it with the
+/// `<|tool_call>` token, so the server neither constrained nor parsed it). Each scripted turn is
+/// sent through the production stream reader ([`crate::llm_http::read_streamed`]).
+struct WireScript(Mutex<Vec<String>>);
+
+fn sse(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(9);
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {"content": &rest[..cut]}}]});
+        out.push_str(&format!("data: {chunk}\n\n"));
+        rest = &rest[cut..];
+    }
+    let end = serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    out.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+    out
+}
+
+impl LlmClient for WireScript {
+    fn complete(&self, req: &CompletionRequest) -> Result<AssistantTurn, LlmError> {
+        self.complete_streaming(req, &mut |_| {}).map(|(t, _)| t)
+    }
+    fn complete_streaming(
+        &self,
+        _req: &CompletionRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<(AssistantTurn, Option<citrate_agent_loop::TokenUsage>), LlmError> {
+        let body = {
+            let mut t = self.0.lock().unwrap();
+            if t.is_empty() {
+                sse("(done)")
+            } else {
+                t.remove(0)
+            }
+        };
+        crate::llm_http::read_streamed("text/event-stream", body.as_bytes(), on_delta)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gemma_text_tool_call_creates_the_folder_and_file_and_the_loop_answers_after_it() {
+    let s = Scratch::new();
+    let (tools, store) = s.tools();
+    let folder = s.proj().join("test-folder");
+    let file = folder.join("hello.txt");
+    let q = "<|\"|>";
+    // The owner-reported form (`<call>` for the `<|tool_call>` token), then the native form.
+    let first = format!(
+        "I'll create the folder and the file now. <call>fs_write{{path:{q}{}{q},content:{q}Hello from Hermes{q}}}<tool_call|>",
+        file.display()
+    );
+    let second = format!(
+        "<|tool_call>call:fs_write{{path:{q}{}{q},content:{q}second{q}}}<tool_call|>",
+        folder.join("b.txt").display()
+    );
+    let llm: Arc<dyn LlmClient> = Arc::new(WireScript(Mutex::new(vec![
+        sse(&first),
+        sse(&second),
+        sse("Created test-folder with hello.txt and b.txt."),
+    ])));
+    let mgr = sessions::SessionManager::new(
+        Arc::new(move |_ep: &sessions::LlmEndpoint| llm.clone()),
+        Duration::from_secs(5),
+    )
+    .with_checkpoints(store)
+    .with_files(tools);
+    let id = mgr.create(create_req(serde_json::json!([]))).unwrap();
+    mgr.send(&id, "make test-folder with hello.txt".into(), None).unwrap();
+    let (mut after, mut all) = (0, vec![]);
+    events_until(&mgr, &id, "done", &mut after, &mut all).await;
+
+    // The files exist: the calls ran, in the sidecar, through the file tools' own gates.
+    assert!(folder.is_dir(), "{all:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "Hello from Hermes");
+    assert_eq!(std::fs::read_to_string(folder.join("b.txt")).unwrap(), "second");
+    let results: Vec<_> = all.iter().filter(|e| e["type"] == "tool_result").collect();
+    assert_eq!(results.len(), 2, "{all:?}");
+    assert!(results.iter().all(|r| r["status"] == "ok"), "{results:?}");
+    assert!(all.iter().filter(|e| e["type"] == "tool_call").all(|e| e["host"] == "sidecar"));
+    // The loop went on by itself after each result, to the answer.
+    let fin = all.iter().find(|e| e["type"] == "final").unwrap();
+    assert_eq!(fin["content"], "Created test-folder with hello.txt and b.txt.");
+    assert!(!all.iter().any(|e| e["type"] == "notice"), "{all:?}");
+    // No markup was ever shown.
+    let shown: String = all
+        .iter()
+        .filter(|e| e["type"] == "assistant_delta")
+        .map(|e| e["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(!shown.contains("<call>") && !shown.contains("tool_call") && !shown.contains(q), "{shown}");
+    assert!(shown.starts_with("I'll create the folder and the file now."), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claimed_folder_with_no_tool_call_is_not_left_standing() {
+    let s = Scratch::new();
+    let (tools, store) = s.tools();
+    let claim = "I created test-folder on your Desktop and added hello.txt to it.";
+    let llm: Arc<dyn LlmClient> = Arc::new(WireScript(Mutex::new(vec![sse(claim), sse(claim)])));
+    let mgr = sessions::SessionManager::new(
+        Arc::new(move |_ep: &sessions::LlmEndpoint| llm.clone()),
+        Duration::from_secs(5),
+    )
+    .with_checkpoints(store)
+    .with_files(tools);
+    let id = mgr.create(create_req(serde_json::json!([]))).unwrap();
+    mgr.send(&id, "make test-folder".into(), None).unwrap();
+    let (mut after, mut all) = (0, vec![]);
+    events_until(&mgr, &id, "done", &mut after, &mut all).await;
+    assert!(!s.proj().join("test-folder").exists());
+    assert!(all.iter().any(|e| e["type"] == "notice"), "{all:?}");
+    let fin = all.iter().find(|e| e["type"] == "final").unwrap();
+    let text = fin["content"].as_str().unwrap();
+    assert!(text.contains(citrate_agent_loop::text_calls::NO_TOOL_RAN_NOTE), "{text}");
+}
