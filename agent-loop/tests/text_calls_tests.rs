@@ -535,3 +535,86 @@ fn structured_calls_are_unchanged_and_stray_markup_in_their_text_is_removed() {
     assert_eq!(ran[0].id, "s1");
     assert_eq!(history[1].content, "checking");
 }
+
+// ---- quoted examples and calls mid-explanation (REV on #173) ------------------------------------
+
+#[test]
+fn markup_in_a_fenced_block_or_an_inline_code_span_is_quoted_text_and_never_a_call() {
+    let fenced = format!(
+        "To write a file, a call looks like this:\n```\n<|tool_call>call:fs_write{{path:{Q}/tmp/x{Q},content:{Q}hi{Q}}}<tool_call|>\n```\nTell me if you want that."
+    );
+    assert!(text_calls::extract(&fenced, 1, &known).is_none());
+    let tilde = format!("~~~text\n<call>shell_run{{argv:[{Q}rm{Q}]}}<tool_call|>\n~~~");
+    assert!(text_calls::extract(&tilde, 1, &known).is_none());
+    let unclosed = format!("Example:\n```\nfs_write{{path:{Q}/tmp/y{Q}}}");
+    assert!(text_calls::extract(&unclosed, 1, &known).is_none());
+    let inline = format!(
+        "The form is `<call>shell_run{{argv:[{Q}ls{Q}]}}<tool_call|>` and ``fs_write{{path:{Q}/a{Q}}}`` too."
+    );
+    assert!(text_calls::extract(&inline, 1, &known).is_none());
+}
+
+#[test]
+fn a_real_call_after_a_quoted_example_still_runs() {
+    let text = format!(
+        "The form is `fs_write{{...}}`. Writing it now.\n<|tool_call>call:fs_write{{path:{Q}/tmp/z{Q},content:{Q}a `tick` and ```fence```{Q}}}<tool_call|>"
+    );
+    let x = text_calls::extract(&text, 1, &known).expect("markup found");
+    assert_eq!(x.calls.len(), 1, "{x:?}");
+    assert_eq!(x.unreadable, 0);
+    let args: serde_json::Value = serde_json::from_str(&x.calls[0].arguments).unwrap();
+    assert_eq!(args["content"], "a `tick` and ```fence```");
+    assert!(x.content.contains("`fs_write{...}`"), "{}", x.content);
+}
+
+#[test]
+fn a_call_followed_by_more_prose_is_not_run_and_counts_as_unreadable() {
+    let text = format!(
+        "I would run <call>shell_run{{argv:[{Q}rm{Q},{Q}-rf{Q},{Q}x{Q}]}}<tool_call|> but only if you agree."
+    );
+    let x = text_calls::extract(&text, 1, &known).expect("markup found");
+    assert!(x.calls.is_empty(), "{x:?}");
+    assert_eq!(x.unreadable, 1);
+    assert!(!x.content.contains("shell_run"), "{}", x.content);
+    // Two calls with prose between them: neither runs.
+    let two = format!(
+        "<|tool_call>call:node_status{{}}<tool_call|> then later <|tool_call>call:node_status{{}}<tool_call|>"
+    );
+    let x = text_calls::extract(&two, 1, &known).expect("markup found");
+    assert!(x.calls.is_empty());
+    assert_eq!(x.unreadable, 2);
+    // A call followed by a code block is mid-explanation too.
+    let code_after = format!("<call>node_status{{}}<tool_call|>\n```\nexample\n```");
+    let x = text_calls::extract(&code_after, 1, &known).expect("markup found");
+    assert!(x.calls.is_empty());
+}
+
+#[test]
+fn a_call_at_the_end_with_only_whitespace_or_a_stray_terminator_after_it_runs() {
+    let text = format!("Checking. <call>node_status{{}}<tool_call|>\n  <tool_call|>\n");
+    let x = text_calls::extract(&text, 1, &known).expect("markup found");
+    assert_eq!(x.calls.len(), 1, "{x:?}");
+    assert_eq!(x.unreadable, 0);
+}
+
+#[test]
+fn a_quoted_example_in_a_reply_runs_nothing_and_reaches_the_member_as_written() {
+    let reply = format!(
+        "Here is the form:\n```\n<|tool_call>call:fs_write{{path:{Q}/tmp/x{Q},content:{Q}hi{Q}}}<tool_call|>\n```"
+    );
+    let llm = ScriptLlm::new(vec![AssistantTurn::text(reply.clone())]);
+    let (reg, host) = registry(ToolOutcome::Ok("written".into()));
+    let sink = Sink::default();
+    let out = run_turn(
+        &cfg(4),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut vec![],
+        "how do you write a file?",
+    );
+    assert_eq!(out, RunOutcome::Answered(reply));
+    assert!(host.calls.lock().unwrap().is_empty(), "nothing ran");
+    assert!(sink.notices().is_empty());
+}
