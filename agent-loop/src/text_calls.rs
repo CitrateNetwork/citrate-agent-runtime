@@ -30,7 +30,7 @@ const MAX_DEPTH: usize = 64;
 /// Shown to the member when markup could not be read.
 pub const UNREADABLE_NOTICE: &str = "Hermes wrote a step the app could not read, so it could not run that step. Nothing was changed by it, and Hermes was asked to try again.";
 /// Sent to the model when markup could not be read.
-pub const UNREADABLE_TO_MODEL: &str = "(Citrate app) Your last reply contained a tool call written as text that could not be read, so nothing ran. Call the tool again through the tool-calling interface with valid arguments, or tell the member plainly what you could not do.";
+pub const UNREADABLE_TO_MODEL: &str = "(Citrate app) Your last reply contained a tool call written as text that could not be read, or that was not the last thing in the reply, so nothing ran. Call the tool again through the tool-calling interface with valid arguments, or tell the member plainly what you could not do.";
 /// Shown to the member when a reply described a change no tool made.
 pub const CLAIM_NOTICE: &str = "Hermes described a change, but no tool ran in this reply, so nothing was changed. Hermes was asked to check.";
 /// Sent to the model when a reply described a change no tool made.
@@ -392,13 +392,28 @@ fn join(pieces: &[&str]) -> String {
 /// bare `name{...}` or `call:name{...}` counts only for known names, so prose is left alone.
 pub fn extract(text: &str, step: u32, known: &dyn Fn(&str) -> bool) -> Option<Extracted> {
     let mut pos = 0;
+    let mut search = 0;
     let mut pieces: Vec<&str> = Vec::new();
     let mut calls = Vec::new();
     let mut unreadable = 0;
     let mut found = false;
-    while let Some((at, opener)) = find_opener(text, pos, known) {
+    // Set once a call is read; prose after it means the call was mid-explanation.
+    let mut after_call = false;
+    let mut mid_text = false;
+    while let Some((at, opener)) = find_opener(text, search, known) {
+        // Markup inside a code span or fence is quoted text, never a call.
+        if let Some((start, end)) = next_code_span(text, search) {
+            if start <= at {
+                search = end;
+                continue;
+            }
+        }
         found = true;
-        pieces.push(&text[pos..at]);
+        let piece = &text[pos..at];
+        if after_call && !piece.trim().is_empty() {
+            mid_text = true;
+        }
+        pieces.push(piece);
         match read_call(text, at, opener) {
             Some((name, arguments, end)) => {
                 calls.push(ToolCall {
@@ -406,6 +421,7 @@ pub fn extract(text: &str, step: u32, known: &dyn Fn(&str) -> bool) -> Option<Ex
                     name,
                     arguments,
                 });
+                after_call = true;
                 pos = end;
             }
             None => {
@@ -418,16 +434,82 @@ pub fn extract(text: &str, step: u32, known: &dyn Fn(&str) -> bool) -> Option<Ex
                 };
             }
         }
+        search = pos;
     }
     if !found {
         return None;
     }
-    pieces.push(&text[pos..]);
+    let tail = &text[pos..];
+    if after_call && !tail.trim().is_empty() {
+        mid_text = true;
+    }
+    pieces.push(tail);
+    // A call written as text runs only as the last thing in the reply. One followed by more prose
+    // (or code) may be an example or a plan the model is describing, so none of them run: the
+    // reply is treated as unreadable (notice to the member, a retry for the model).
+    if mid_text && !calls.is_empty() {
+        unreadable += calls.len();
+        calls.clear();
+    }
     Some(Extracted {
         content: join(&pieces),
         calls,
         unreadable,
     })
+}
+
+/// The first Markdown code span or fence that starts at or after `from`: `(start, end)`, end
+/// exclusive. A run of three or more backticks (or tildes) at the start of a line opens a fence
+/// that runs to a closing line of the same character at least as long, or to the end of the text.
+/// Any other backtick run opens an inline span closed by the next run of the same length; a run
+/// with no partner is a literal backtick and is skipped.
+fn next_code_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let run = |i: usize, c: u8| bytes[i..].iter().take_while(|&&b| b == c).count();
+    let mut i = from;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c != b'`' && c != b'~' {
+            i += 1;
+            continue;
+        }
+        let n = run(i, c);
+        let line_start = text[..i].rfind('\n').map_or(0, |l| l + 1);
+        let at_line_start = text[line_start..i].trim().is_empty();
+        if n >= 3 && at_line_start {
+            // Fence: find a closing line made of the same character, at least n long.
+            let mut line = text[i..].find('\n').map(|l| i + l + 1);
+            while let Some(l) = line {
+                let rest = &text[l..];
+                let trimmed = rest.trim_start_matches([' ', '\t']);
+                let off = l + (rest.len() - trimmed.len());
+                if off < bytes.len() && bytes[off] == c && run(off, c) >= n {
+                    let close = off + run(off, c);
+                    let end = text[close..].find('\n').map_or(text.len(), |e| close + e);
+                    return Some((i, end));
+                }
+                line = text[l..].find('\n').map(|e| l + e + 1);
+            }
+            return Some((i, text.len()));
+        }
+        if c == b'`' {
+            // Inline span: the next backtick run of exactly n.
+            let mut j = i + n;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let m = run(j, b'`');
+                    if m == n {
+                        return Some((i, j + m));
+                    }
+                    j += m;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        i += n;
+    }
+    None
 }
 
 /// Keeps tool-call markup out of the streamed text. Text is passed on as it arrives, except a
