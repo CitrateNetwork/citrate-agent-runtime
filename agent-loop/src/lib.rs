@@ -34,6 +34,7 @@ pub mod personas;
 pub mod planner;
 pub mod retrieval;
 pub mod skills;
+pub mod text_calls;
 pub mod tool_search;
 pub mod verifiers_tooling;
 pub mod workflows;
@@ -611,6 +612,13 @@ pub enum Event {
     Final {
         content: String,
     },
+    /// HERMES-TOOLS-066: something the member should know about this step that is neither the
+    /// answer nor an error (the turn goes on): a tool call the model wrote as text could not be
+    /// read, or a reply described a change no tool made. Clients that do not know the kind skip it.
+    Notice {
+        step: u32,
+        text: String,
+    },
     /// citrate-core #681: the sidecar's final-answer check removed deploy claims that no receipt
     /// or chain read supports. Emitted just before the corrected `final`, so a client that already
     /// streamed the model's text knows the final answer replaces it.
@@ -671,6 +679,7 @@ impl Event {
             Event::Tainted { .. } => "tainted",
             Event::AssistantDelta { .. } => "assistant_delta",
             Event::Final { .. } => "final",
+            Event::Notice { .. } => "notice",
             Event::AnswerCheck { .. } => "answer_check",
             Event::Usage { .. } => "usage",
             Event::Plan { .. } => "plan",
@@ -943,6 +952,11 @@ pub fn run_turn_with(
         opts.budget.as_ref().map(|(b, _)| b.max_context_tokens),
         tools.specs(),
     );
+    // HERMES-TOOLS-066: tool calls written as text, and claims no tool result backs.
+    let tool_names: Vec<String> = tools.specs().iter().map(|s| s.name.clone()).collect();
+    let mut unreadable_retries = 0u32;
+    let mut claim_retried = false;
+    let mut changed_this_turn = false;
     for step in 1..=cfg.max_steps {
         if stop.is_stopped() {
             return finish(sink, RunOutcome::Stopped);
@@ -989,7 +1003,14 @@ pub fn run_turn_with(
             max_tokens: cfg.max_tokens,
         };
         let mut deltas = DeltaCoalescer::new(step);
-        let streamed = llm.complete_streaming(&req, &mut |d| deltas.push(sink, d));
+        // HERMES-TOOLS-066: markup never reaches the member, even mid-stream.
+        let mut guard = text_calls::StreamGuard::new(&tool_names);
+        let streamed = llm.complete_streaming(&req, &mut |d| {
+            let shown = guard.push(d);
+            deltas.push(sink, &shown);
+        });
+        let tail = guard.finish();
+        deltas.push(sink, &tail);
         deltas.flush(sink);
         let turn = match streamed {
             Ok((t, usage)) => {
@@ -1012,12 +1033,47 @@ pub fn run_turn_with(
                 return finish(sink, RunOutcome::Failed(msg));
             }
         };
+        let (mut turn, unreadable) = recover_text_calls(turn, step, tools);
         history.push(Message {
             role: Role::Assistant,
             content: turn.content.clone(),
             tool_calls: turn.tool_calls.clone(),
             tool_call_id: None,
         });
+        if turn.tool_calls.is_empty() && unreadable > 0 && step < cfg.max_steps && unreadable_retries < 2 {
+            // HERMES-TOOLS-066: a call that could not be read ran nothing; say so to both sides
+            // and let the model try again, instead of ending the turn on markup.
+            unreadable_retries += 1;
+            sink.emit(Event::Notice {
+                step,
+                text: text_calls::UNREADABLE_NOTICE.into(),
+            });
+            history.push(Message::user(text_calls::UNREADABLE_TO_MODEL));
+            continue;
+        }
+        if turn.tool_calls.is_empty() && turn.content.trim().is_empty() && unreadable > 0 {
+            turn.content = text_calls::UNREADABLE_ANSWER.into();
+            if let Some(last) = history.last_mut() {
+                last.content = turn.content.clone();
+            }
+        }
+        if turn.tool_calls.is_empty() && !changed_this_turn && text_calls::claims_a_change(&turn.content) {
+            // HERMES-TOOLS-066: a reply may not claim a change no tool result confirmed. Once per
+            // turn the model is told and asked again; after that the answer carries a note.
+            if !claim_retried && step < cfg.max_steps {
+                claim_retried = true;
+                sink.emit(Event::Notice {
+                    step,
+                    text: text_calls::CLAIM_NOTICE.into(),
+                });
+                history.push(Message::user(text_calls::NO_TOOL_RAN_TO_MODEL));
+                continue;
+            }
+            turn.content = format!("{}\n\n{}", turn.content.trim_end(), text_calls::NO_TOOL_RAN_NOTE);
+            if let Some(last) = history.last_mut() {
+                last.content = turn.content.clone();
+            }
+        }
         if turn.tool_calls.is_empty() {
             // #691: a message that arrived during this model call is not lost to the answer: the
             // loop takes one more step with it (or, at the step limit, the turn ends without it).
@@ -1177,6 +1233,15 @@ pub fn run_turn_with(
                     }
                     ToolOutcome::Denied(_) => false,
                 };
+            if ran
+                && matches!(
+                    outcome,
+                    ToolOutcome::Ok(_) | ToolOutcome::Untrusted(_) | ToolOutcome::Vouched(_)
+                )
+                && spec.is_some_and(|s| s.annotations.is_effectful())
+            {
+                changed_this_turn = true;
+            }
             if ingested_untrusted {
                 let reason = format!("{} returned untrusted content", call.name);
                 if tools.taint().taint(&call.name, &reason) {
@@ -1195,6 +1260,30 @@ pub fn run_turn_with(
         message: format!("step budget of {} exhausted", cfg.max_steps),
     });
     finish(sink, RunOutcome::StepLimit)
+}
+
+/// HERMES-TOOLS-066: a reply with no structured tool calls may still hold calls written as text
+/// (see [`text_calls`]); they become ordinary calls and pass every gate below. Markup is removed
+/// from the text either way. Returns the turn and how many written calls could not be read.
+fn recover_text_calls(turn: AssistantTurn, step: u32, tools: &ToolRegistry) -> (AssistantTurn, usize) {
+    let known = |n: &str| tools.spec(n).is_some();
+    match text_calls::extract(&turn.content, step, &known) {
+        None => (turn, 0),
+        Some(x) if !turn.tool_calls.is_empty() => (
+            AssistantTurn {
+                content: x.content,
+                tool_calls: turn.tool_calls,
+            },
+            0,
+        ),
+        Some(x) => (
+            AssistantTurn {
+                content: x.content,
+                tool_calls: x.calls,
+            },
+            x.unreadable,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
