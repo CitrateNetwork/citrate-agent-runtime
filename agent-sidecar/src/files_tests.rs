@@ -1233,7 +1233,8 @@ fn sse(text: &str) -> String {
         while !rest.is_char_boundary(cut) {
             cut += 1;
         }
-        let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {"content": &rest[..cut]}}]});
+        let chunk =
+            serde_json::json!({"choices": [{"index": 0, "delta": {"content": &rest[..cut]}}]});
         out.push_str(&format!("data: {chunk}\n\n"));
         rest = &rest[cut..];
     }
@@ -1291,21 +1292,31 @@ async fn a_gemma_text_tool_call_creates_the_folder_and_file_and_the_loop_answers
     .with_checkpoints(store)
     .with_files(tools);
     let id = mgr.create(create_req(serde_json::json!([]))).unwrap();
-    mgr.send(&id, "make test-folder with hello.txt".into(), None).unwrap();
+    mgr.send(&id, "make test-folder with hello.txt".into(), None)
+        .unwrap();
     let (mut after, mut all) = (0, vec![]);
     events_until(&mgr, &id, "done", &mut after, &mut all).await;
 
     // The files exist: the calls ran, in the sidecar, through the file tools' own gates.
     assert!(folder.is_dir(), "{all:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "Hello from Hermes");
-    assert_eq!(std::fs::read_to_string(folder.join("b.txt")).unwrap(), "second");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("b.txt")).unwrap(),
+        "second"
+    );
     let results: Vec<_> = all.iter().filter(|e| e["type"] == "tool_result").collect();
     assert_eq!(results.len(), 2, "{all:?}");
     assert!(results.iter().all(|r| r["status"] == "ok"), "{results:?}");
-    assert!(all.iter().filter(|e| e["type"] == "tool_call").all(|e| e["host"] == "sidecar"));
+    assert!(all
+        .iter()
+        .filter(|e| e["type"] == "tool_call")
+        .all(|e| e["host"] == "sidecar"));
     // The loop went on by itself after each result, to the answer.
     let fin = all.iter().find(|e| e["type"] == "final").unwrap();
-    assert_eq!(fin["content"], "Created test-folder with hello.txt and b.txt.");
+    assert_eq!(
+        fin["content"],
+        "Created test-folder with hello.txt and b.txt."
+    );
     assert!(!all.iter().any(|e| e["type"] == "notice"), "{all:?}");
     // No markup was ever shown.
     let shown: String = all
@@ -1313,8 +1324,14 @@ async fn a_gemma_text_tool_call_creates_the_folder_and_file_and_the_loop_answers
         .filter(|e| e["type"] == "assistant_delta")
         .map(|e| e["text"].as_str().unwrap_or("").to_string())
         .collect();
-    assert!(!shown.contains("<call>") && !shown.contains("tool_call") && !shown.contains(q), "{shown}");
-    assert!(shown.starts_with("I'll create the folder and the file now."), "{shown}");
+    assert!(
+        !shown.contains("<call>") && !shown.contains("tool_call") && !shown.contains(q),
+        "{shown}"
+    );
+    assert!(
+        shown.starts_with("I'll create the folder and the file now."),
+        "{shown}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1337,5 +1354,8 @@ async fn a_claimed_folder_with_no_tool_call_is_not_left_standing() {
     assert!(all.iter().any(|e| e["type"] == "notice"), "{all:?}");
     let fin = all.iter().find(|e| e["type"] == "final").unwrap();
     let text = fin["content"].as_str().unwrap();
-    assert!(text.contains(citrate_agent_loop::text_calls::NO_TOOL_RAN_NOTE), "{text}");
+    assert!(
+        text.contains(citrate_agent_loop::text_calls::NO_TOOL_RAN_NOTE),
+        "{text}"
+    );
 }

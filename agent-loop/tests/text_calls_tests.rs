@@ -87,7 +87,10 @@ fn several_native_calls_and_nested_values_are_read_in_order() {
     assert_eq!(x.calls.len(), 2);
     assert_eq!(x.calls[0].arguments, "{}");
     let args: serde_json::Value = serde_json::from_str(&x.calls[1].arguments).unwrap();
-    assert_eq!(args["meta"]["tags"], serde_json::json!(["a", 1.5, null, true]));
+    assert_eq!(
+        args["meta"]["tags"],
+        serde_json::json!(["a", 1.5, null, true])
+    );
     assert_eq!(args["content"], "line, with: punctuation}");
     assert_eq!(x.calls[1].id, "text_call_1_1");
 }
@@ -126,7 +129,11 @@ fn stream(pieces: &[&str]) -> String {
 
 #[test]
 fn the_stream_guard_never_lets_markup_through_even_split_across_pieces() {
-    let shown = stream(&["Let's run ls first. <|to", "ol_call>call:shell_run{argv:[<|\"", "|>ls<|\"|>]}<tool_call|>"]);
+    let shown = stream(&[
+        "Let's run ls first. <|to",
+        "ol_call>call:shell_run{argv:[<|\"",
+        "|>ls<|\"|>]}<tool_call|>",
+    ]);
     assert_eq!(shown, "Let's run ls first.");
     let shown = stream(&["first ... <ca", "ll>shell_run{argv:[]}"]);
     assert_eq!(shown, "first ...");
@@ -146,7 +153,11 @@ fn what_the_guard_showed_is_always_a_prefix_of_the_cleaned_text() {
     let raw = format!("Checking the folder now.   <call>shell_run{{argv:[{Q}ls{Q}]}}<tool_call|>\nThen I'll report.");
     let shown = stream(&[&raw[..20], &raw[20..31], &raw[31..]]);
     let x = text_calls::extract(&raw, 1, &known).unwrap();
-    assert!(x.content.starts_with(&shown), "shown {shown:?} cleaned {:?}", x.content);
+    assert!(
+        x.content.starts_with(&shown),
+        "shown {shown:?} cleaned {:?}",
+        x.content
+    );
 }
 
 // ---- claims -------------------------------------------------------------------------------------
@@ -320,20 +331,41 @@ fn a_native_text_call_runs_and_the_loop_continues_to_the_answer() {
     let (reg, host) = registry(ToolOutcome::Ok("hello.txt".into()));
     let sink = Sink::default();
     let mut history = vec![];
-    let out = run_turn(&cfg(6), &llm, &reg, &sink, &StopFlag::default(), &mut history, "list it");
-    assert_eq!(out, RunOutcome::Answered("The folder holds hello.txt.".into()));
+    let out = run_turn(
+        &cfg(6),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut history,
+        "list it",
+    );
+    assert_eq!(
+        out,
+        RunOutcome::Answered("The folder holds hello.txt.".into())
+    );
     let ran = host.calls.lock().unwrap().clone();
     assert_eq!(ran.len(), 1);
     assert_eq!(ran[0].name, "shell_run");
     assert_eq!(
         sink.kinds(),
         vec![
-            "step_start", "assistant_delta", "tool_call", "tool_result", "step_end", "step_start",
-            "assistant_delta", "final", "done"
+            "step_start",
+            "assistant_delta",
+            "tool_call",
+            "tool_result",
+            "step_end",
+            "step_start",
+            "assistant_delta",
+            "final",
+            "done"
         ]
     );
     let streamed = sink.streamed();
-    assert!(!streamed.contains("<call>") && !streamed.contains(Q), "{streamed}");
+    assert!(
+        !streamed.contains("<call>") && !streamed.contains(Q),
+        "{streamed}"
+    );
     // History carries the call as a structured call, so the next request shows the model its own
     // call in the template's native form, and the tool result follows it.
     assert_eq!(history[1].tool_calls.len(), 1);
@@ -357,16 +389,31 @@ fn an_unreadable_call_is_never_shown_and_the_model_is_told_nothing_ran() {
     let (reg, host) = registry(ToolOutcome::Ok("hello.txt".into()));
     let sink = Sink::default();
     let mut history = vec![];
-    let out = run_turn(&cfg(6), &llm, &reg, &sink, &StopFlag::default(), &mut history, "list it");
+    let out = run_turn(
+        &cfg(6),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut history,
+        "list it",
+    );
     assert_eq!(out, RunOutcome::Answered("It holds hello.txt.".into()));
-    assert_eq!(host.calls.lock().unwrap().len(), 1, "only the readable retry ran");
+    assert_eq!(
+        host.calls.lock().unwrap().len(),
+        1,
+        "only the readable retry ran"
+    );
     assert!(!sink.streamed().contains("tool_call"));
     let notes = sink.notices();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("could not run that step"), "{}", notes[0]);
     // The model was told, in the next request, that nothing ran.
     let second = &llm.seen.lock().unwrap()[1];
-    let told = second.messages.iter().any(|m| m.role == Role::User && m.content.contains("nothing ran"));
+    let told = second
+        .messages
+        .iter()
+        .any(|m| m.role == Role::User && m.content.contains("nothing ran"));
     assert!(told, "{:?}", second.messages);
 }
 
@@ -377,17 +424,31 @@ fn a_claimed_change_with_no_tool_result_is_sent_back_once_then_annotated() {
     let (reg, host) = registry(ToolOutcome::Ok("ok".into()));
     let sink = Sink::default();
     let mut history = vec![];
-    let out = run_turn(&cfg(6), &llm, &reg, &sink, &StopFlag::default(), &mut history, "make a folder");
+    let out = run_turn(
+        &cfg(6),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut history,
+        "make a folder",
+    );
     assert!(host.calls.lock().unwrap().is_empty());
     let RunOutcome::Answered(answer) = out else {
         panic!("answered")
     };
-    assert!(answer.starts_with(claim), "the streamed text stays a prefix: {answer}");
+    assert!(
+        answer.starts_with(claim),
+        "the streamed text stays a prefix: {answer}"
+    );
     assert!(answer.contains(text_calls::NO_TOOL_RAN_NOTE), "{answer}");
     assert_eq!(sink.final_text().as_deref(), Some(answer.as_str()));
     assert_eq!(llm.seen.lock().unwrap().len(), 2, "one retry, not a loop");
     let second = &llm.seen.lock().unwrap()[1];
-    assert!(second.messages.iter().any(|m| m.role == Role::User && m.content.contains("No tool ran")));
+    assert!(second
+        .messages
+        .iter()
+        .any(|m| m.role == Role::User && m.content.contains("No tool ran")));
 }
 
 #[test]
@@ -401,22 +462,43 @@ fn a_change_claim_backed_by_a_tool_result_this_turn_is_left_alone() {
     let (reg, _host) = registry(ToolOutcome::Ok("{\"written\":true}".into()));
     let sink = Sink::default();
     let mut history = vec![];
-    let out = run_turn(&cfg(6), &llm, &reg, &sink, &StopFlag::default(), &mut history, "write it");
-    assert_eq!(out, RunOutcome::Answered("I created hello.txt in /tmp/t.".into()));
+    let out = run_turn(
+        &cfg(6),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut history,
+        "write it",
+    );
+    assert_eq!(
+        out,
+        RunOutcome::Answered("I created hello.txt in /tmp/t.".into())
+    );
     assert!(sink.notices().is_empty());
 }
 
 #[test]
 fn a_claimed_change_after_a_denied_call_is_still_unbacked() {
     let llm = ScriptLlm::new(vec![
-        AssistantTurn::text(format!("<call>fs_write{{path:{Q}/tmp/x{Q},content:{Q}a{Q}}}<tool_call|>")),
+        AssistantTurn::text(format!(
+            "<call>fs_write{{path:{Q}/tmp/x{Q},content:{Q}a{Q}}}<tool_call|>"
+        )),
         AssistantTurn::text("I saved the file /tmp/x."),
         AssistantTurn::text("I saved the file /tmp/x."),
     ]);
     let (reg, _host) = registry(ToolOutcome::Denied("the member declined".into()));
     let sink = Sink::default();
     let mut history = vec![];
-    let out = run_turn(&cfg(6), &llm, &reg, &sink, &StopFlag::default(), &mut history, "save it");
+    let out = run_turn(
+        &cfg(6),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut history,
+        "save it",
+    );
     let RunOutcome::Answered(answer) = out else {
         panic!("answered")
     };
@@ -439,7 +521,15 @@ fn structured_calls_are_unchanged_and_stray_markup_in_their_text_is_removed() {
     let (reg, host) = registry(ToolOutcome::Ok("a".into()));
     let sink = Sink::default();
     let mut history = vec![];
-    run_turn(&cfg(6), &llm, &reg, &sink, &StopFlag::default(), &mut history, "ls");
+    run_turn(
+        &cfg(6),
+        &llm,
+        &reg,
+        &sink,
+        &StopFlag::default(),
+        &mut history,
+        "ls",
+    );
     let ran = host.calls.lock().unwrap().clone();
     assert_eq!(ran.len(), 1);
     assert_eq!(ran[0].id, "s1");

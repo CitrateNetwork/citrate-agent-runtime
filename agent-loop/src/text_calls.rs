@@ -202,7 +202,10 @@ impl<'a> Reader<'a> {
                     return None;
                 }
                 self.i += end;
-                Some(serde_json::from_str::<Value>(word).unwrap_or_else(|_| Value::String(word.to_string())))
+                Some(
+                    serde_json::from_str::<Value>(word)
+                        .unwrap_or_else(|_| Value::String(word.to_string())),
+                )
             }
         }
     }
@@ -366,8 +369,16 @@ fn unreadable_end(text: &str, at: usize, opener: Opener) -> usize {
 /// Join what is left around the markup: the text before the first markup keeps its start (it is
 /// what the stream guard already showed), later pieces become their own paragraphs.
 fn join(pieces: &[&str]) -> String {
-    let mut out = pieces.first().map(|p| p.trim_end().to_string()).unwrap_or_default();
-    for p in pieces.iter().skip(1).map(|p| p.trim()).filter(|p| !p.is_empty()) {
+    let mut out = pieces
+        .first()
+        .map(|p| p.trim_end().to_string())
+        .unwrap_or_default();
+    for p in pieces
+        .iter()
+        .skip(1)
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+    {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -483,20 +494,85 @@ impl StreamGuard {
 }
 
 const CLAIM_PHRASES: &[&str] = &[
-    "i created", "i've created", "i have created", "i made", "i've made", "i have made",
-    "i wrote", "i've written", "i have written", "i saved", "i've saved", "i have saved",
-    "i added", "i've added", "i have added", "i deleted", "i've deleted", "i have deleted",
-    "i removed", "i've removed", "i have removed", "i moved", "i've moved", "i have moved",
-    "i renamed", "i've renamed", "i have renamed", "i copied", "i've copied", "i have copied",
-    "i updated", "i've updated", "i have updated", "i edited", "i've edited", "i have edited",
-    "i successfully", "has been created", "have been created", "was created", "were created",
-    "has been saved", "was saved", "has been written", "was written", "has been deleted",
-    "was deleted", "has been removed", "was removed", "has been moved", "was moved",
-    "has been renamed", "was renamed", "has been added", "was added", "has been updated",
-    "was updated", "created successfully", "saved successfully", "written successfully",
+    "i created",
+    "i've created",
+    "i have created",
+    "i made",
+    "i've made",
+    "i have made",
+    "i wrote",
+    "i've written",
+    "i have written",
+    "i saved",
+    "i've saved",
+    "i have saved",
+    "i added",
+    "i've added",
+    "i have added",
+    "i deleted",
+    "i've deleted",
+    "i have deleted",
+    "i removed",
+    "i've removed",
+    "i have removed",
+    "i moved",
+    "i've moved",
+    "i have moved",
+    "i renamed",
+    "i've renamed",
+    "i have renamed",
+    "i copied",
+    "i've copied",
+    "i have copied",
+    "i updated",
+    "i've updated",
+    "i have updated",
+    "i edited",
+    "i've edited",
+    "i have edited",
+    "i successfully",
+    "has been created",
+    "have been created",
+    "was created",
+    "were created",
+    "has been saved",
+    "was saved",
+    "has been written",
+    "was written",
+    "has been deleted",
+    "was deleted",
+    "has been removed",
+    "was removed",
+    "has been moved",
+    "was moved",
+    "has been renamed",
+    "was renamed",
+    "has been added",
+    "was added",
+    "has been updated",
+    "was updated",
+    "created successfully",
+    "saved successfully",
+    "written successfully",
 ];
-const CLAIM_OBJECTS: &[&str] = &["file", "folder", "directory", "desktop", "document", ".txt", ".md"];
-const NEGATIONS: &[&str] = &["not ", "n't", "never", "unable", "cannot", "failed", "could not"];
+const CLAIM_OBJECTS: &[&str] = &[
+    "file",
+    "folder",
+    "directory",
+    "desktop",
+    "document",
+    ".txt",
+    ".md",
+];
+const NEGATIONS: &[&str] = &[
+    "not ",
+    "n't",
+    "never",
+    "unable",
+    "cannot",
+    "failed",
+    "could not",
+];
 
 /// Whether `answer` tells the member that something on the device was created or changed (a
 /// file, a folder, a document). Negated sentences, questions and plans do not count.
@@ -506,6 +582,7 @@ pub fn claims_a_change(answer: &str) -> bool {
         .split(['\n', '!', '?'])
         .filter(|s| !NEGATIONS.iter().any(|n| s.contains(n)))
         .any(|s| {
-            CLAIM_PHRASES.iter().any(|p| s.contains(p)) && CLAIM_OBJECTS.iter().any(|o| s.contains(o))
+            CLAIM_PHRASES.iter().any(|p| s.contains(p))
+                && CLAIM_OBJECTS.iter().any(|o| s.contains(o))
         })
 }

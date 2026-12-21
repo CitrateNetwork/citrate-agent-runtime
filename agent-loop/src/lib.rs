@@ -1040,7 +1040,11 @@ pub fn run_turn_with(
             tool_calls: turn.tool_calls.clone(),
             tool_call_id: None,
         });
-        if turn.tool_calls.is_empty() && unreadable > 0 && step < cfg.max_steps && unreadable_retries < 2 {
+        if turn.tool_calls.is_empty()
+            && unreadable > 0
+            && step < cfg.max_steps
+            && unreadable_retries < 2
+        {
             // HERMES-TOOLS-066: a call that could not be read ran nothing; say so to both sides
             // and let the model try again, instead of ending the turn on markup.
             unreadable_retries += 1;
@@ -1057,7 +1061,10 @@ pub fn run_turn_with(
                 last.content = turn.content.clone();
             }
         }
-        if turn.tool_calls.is_empty() && !changed_this_turn && text_calls::claims_a_change(&turn.content) {
+        if turn.tool_calls.is_empty()
+            && !changed_this_turn
+            && text_calls::claims_a_change(&turn.content)
+        {
             // HERMES-TOOLS-066: a reply may not claim a change no tool result confirmed. Once per
             // turn the model is told and asked again; after that the answer carries a note.
             if !claim_retried && step < cfg.max_steps {
@@ -1069,7 +1076,11 @@ pub fn run_turn_with(
                 history.push(Message::user(text_calls::NO_TOOL_RAN_TO_MODEL));
                 continue;
             }
-            turn.content = format!("{}\n\n{}", turn.content.trim_end(), text_calls::NO_TOOL_RAN_NOTE);
+            turn.content = format!(
+                "{}\n\n{}",
+                turn.content.trim_end(),
+                text_calls::NO_TOOL_RAN_NOTE
+            );
             if let Some(last) = history.last_mut() {
                 last.content = turn.content.clone();
             }
@@ -1265,7 +1276,11 @@ pub fn run_turn_with(
 /// HERMES-TOOLS-066: a reply with no structured tool calls may still hold calls written as text
 /// (see [`text_calls`]); they become ordinary calls and pass every gate below. Markup is removed
 /// from the text either way. Returns the turn and how many written calls could not be read.
-fn recover_text_calls(turn: AssistantTurn, step: u32, tools: &ToolRegistry) -> (AssistantTurn, usize) {
+fn recover_text_calls(
+    turn: AssistantTurn,
+    step: u32,
+    tools: &ToolRegistry,
+) -> (AssistantTurn, usize) {
     let known = |n: &str| tools.spec(n).is_some();
     match text_calls::extract(&turn.content, step, &known) {
         None => (turn, 0),
