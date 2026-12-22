@@ -577,22 +577,20 @@ fn a_call_followed_by_more_prose_is_not_run_and_counts_as_unreadable() {
     assert_eq!(x.unreadable, 1);
     assert!(!x.content.contains("shell_run"), "{}", x.content);
     // Two calls with prose between them: neither runs.
-    let two = format!(
-        "<|tool_call>call:node_status{{}}<tool_call|> then later <|tool_call>call:node_status{{}}<tool_call|>"
-    );
-    let x = text_calls::extract(&two, 1, &known).expect("markup found");
+    let two = "<|tool_call>call:node_status{}<tool_call|> then later <|tool_call>call:node_status{}<tool_call|>";
+    let x = text_calls::extract(two, 1, &known).expect("markup found");
     assert!(x.calls.is_empty());
     assert_eq!(x.unreadable, 2);
     // A call followed by a code block is mid-explanation too.
-    let code_after = format!("<call>node_status{{}}<tool_call|>\n```\nexample\n```");
-    let x = text_calls::extract(&code_after, 1, &known).expect("markup found");
+    let code_after = "<call>node_status{}<tool_call|>\n```\nexample\n```";
+    let x = text_calls::extract(code_after, 1, &known).expect("markup found");
     assert!(x.calls.is_empty());
 }
 
 #[test]
 fn a_call_at_the_end_with_only_whitespace_or_a_stray_terminator_after_it_runs() {
-    let text = format!("Checking. <call>node_status{{}}<tool_call|>\n  <tool_call|>\n");
-    let x = text_calls::extract(&text, 1, &known).expect("markup found");
+    let text = "Checking. <call>node_status{}<tool_call|>\n  <tool_call|>\n";
+    let x = text_calls::extract(text, 1, &known).expect("markup found");
     assert_eq!(x.calls.len(), 1, "{x:?}");
     assert_eq!(x.unreadable, 0);
 }
