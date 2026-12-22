@@ -819,3 +819,101 @@ fn a_vouched_result_does_not_taint_but_the_same_tools_plain_output_does() {
     );
     assert!(tools.taint().is_tainted());
 }
+
+// HERMES-TOOLS-066 (REV on #173): a tool call the model wrote as text goes through the same gates
+// as a structured one. After taint, an effectful text call still needs an explicit member decision,
+// and a host that cannot ask a member refuses it.
+const Q: &str = "<|\"|>";
+
+fn text_write_call() -> AssistantTurn {
+    AssistantTurn::text(format!(
+        "Saving it. <|tool_call>call:write_file{{path:{Q}notes.txt{Q},content:{Q}hi{Q}}}<tool_call|>"
+    ))
+}
+
+fn text_tool_call(sink: &Sink, name: &str) -> Event {
+    sink.events()
+        .into_iter()
+        .find(|e| matches!(e, Event::ToolCall { call, .. } if call.name == name && call.id.starts_with("text_call_")))
+        .unwrap_or_else(|| panic!("no text-recovered tool_call for {name}"))
+}
+
+#[test]
+fn a_text_recovered_call_in_a_tainted_session_still_needs_explicit_approval() {
+    let llm = ScriptLlm::new(vec![
+        AssistantTurn::tools(vec![call("c1", "web_fetch")]),
+        text_write_call(),
+        AssistantTurn::text("done"),
+    ]);
+    let host = Arc::new(RecHost::new(true, ToolOutcome::Ok("ok".into())));
+    let tools = ToolRegistry::new(catalog()).with_host(HostKind::Core, host.clone());
+    let sink = Sink::default();
+    run_turn(
+        &cfg(),
+        &llm,
+        &tools,
+        &sink,
+        &StopFlag::default(),
+        &mut vec![],
+        "go",
+    );
+    let (hic, reason, _) = hic_of(&text_tool_call(&sink, "write_file"));
+    assert_eq!(hic, Some("required"));
+    assert!(
+        reason.unwrap().contains("web_fetch"),
+        "the reason names the source"
+    );
+    let explicit: Vec<String> = host.explicit().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        explicit,
+        vec!["write_file"],
+        "only through the explicit-approval path"
+    );
+    assert_eq!(
+        host.plain(),
+        vec!["web_fetch"],
+        "never through the ordinary path"
+    );
+}
+
+#[test]
+fn a_text_recovered_call_in_a_tainted_session_is_refused_by_a_host_that_cannot_ask() {
+    let llm = ScriptLlm::new(vec![
+        AssistantTurn::tools(vec![call("c1", "web_fetch")]),
+        text_write_call(),
+        AssistantTurn::text("done"),
+    ]);
+    let host = Arc::new(RecHost::new(false, ToolOutcome::Ok("ok".into())));
+    let tools = ToolRegistry::new(catalog()).with_host(HostKind::Core, host.clone());
+    let sink = Sink::default();
+    run_turn(
+        &cfg(),
+        &llm,
+        &tools,
+        &sink,
+        &StopFlag::default(),
+        &mut vec![],
+        "go",
+    );
+    assert!(host.explicit().is_empty());
+    assert_eq!(host.plain(), vec!["web_fetch"], "the text call never ran");
+}
+
+#[test]
+fn an_untainted_text_recovered_call_keeps_the_ordinary_path() {
+    let llm = ScriptLlm::new(vec![text_write_call(), AssistantTurn::text("done")]);
+    let host = Arc::new(RecHost::new(true, ToolOutcome::Ok("ok".into())));
+    let tools = ToolRegistry::new(catalog()).with_host(HostKind::Core, host.clone());
+    let sink = Sink::default();
+    run_turn(
+        &cfg(),
+        &llm,
+        &tools,
+        &sink,
+        &StopFlag::default(),
+        &mut vec![],
+        "go",
+    );
+    assert_eq!(hic_of(&text_tool_call(&sink, "write_file")).0, None);
+    assert_eq!(host.plain(), vec!["write_file"]);
+}
