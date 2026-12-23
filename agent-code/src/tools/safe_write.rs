@@ -94,6 +94,13 @@ pub(crate) fn open_for_edit(wp: &WorkspacePath) -> Result<File, AgentError> {
     imp::open(wp, false)
 }
 
+/// Open an existing regular file for reading using the same descriptor walk
+/// and link policy as the writing tools. Only Unix callers use this path.
+#[cfg(unix)]
+pub(crate) fn open_for_read(wp: &WorkspacePath) -> Result<File, AgentError> {
+    imp::open_read(wp)
+}
+
 #[cfg(unix)]
 mod imp {
     use super::{fail, WorkspacePath, OUTSIDE};
@@ -243,6 +250,43 @@ mod imp {
                 .map_err(|e| fail(format!("failed to truncate: {e}")))?;
         }
         Ok(file)
+    }
+
+    pub(super) fn open_read(wp: &WorkspacePath) -> Result<File, AgentError> {
+        let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut dir = openat(
+            rustix::fs::CWD,
+            wp.root.as_path(),
+            root_flags,
+            Mode::empty(),
+        )
+        .map_err(|e| fail(format!("invalid workspace dir: {e}")))?;
+        let mut names: Vec<&OsStr> = wp.rel.iter().collect();
+        let leaf = names.pop().ok_or_else(|| fail("invalid file path"))?;
+        for name in names {
+            dir = open_dir(&dir, name, false)?;
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let fd = openat(&dir, leaf, flags, Mode::empty()).map_err(|e| {
+            if e == Errno::LOOP || e == Errno::MLINK {
+                fail("refusing to read through a symbolic link")
+            } else {
+                fail(format!("failed to open file: {e}"))
+            }
+        })?;
+        let st = fstat(&fd).map_err(|e| fail(format!("cannot stat the opened file: {e}")))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(fail("refusing to read: the target is not a regular file"));
+        }
+        if st.st_nlink != 1 {
+            return Err(fail(
+                "refusing to read: the target has more than one hard link",
+            ));
+        }
+        if !fd_inside(&fd, &wp.root)? {
+            return Err(fail(OUTSIDE));
+        }
+        Ok(File::from(fd))
     }
 }
 

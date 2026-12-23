@@ -1,15 +1,20 @@
 //! FileRead tool — read contents of a file in the workspace.
 //!
-//! Data source: local filesystem via `tokio::fs::read_to_string`.
-//! Restricted to the workspace directory to prevent path traversal.
+//! Data source: local filesystem. On Unix, reads use the descriptor walk and
+//! link policy shared with the writing tools. Other platforms retain the
+//! existing canonical-path reader pending a platform-specific descriptor API.
 
 use citrate_agent_core::error::AgentError;
 use citrate_agent_core::tool::{AgentTool, RiskLevel, ToolContext, ToolResult};
+#[cfg(not(unix))]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use tokio::io::AsyncReadExt;
 
 pub struct FileRead;
 
 /// Resolve a path relative to the workspace, blocking traversal outside it.
+#[cfg(not(unix))]
 fn resolve_workspace_path(workspace: &str, path: &str) -> Result<PathBuf, AgentError> {
     let workspace = Path::new(workspace)
         .canonicalize()
@@ -80,10 +85,24 @@ impl AgentTool for FileRead {
             .and_then(|p| p.as_str())
             .ok_or_else(|| AgentError::InvalidParams("'path' is required".into()))?;
 
-        let resolved = resolve_workspace_path(&ctx.workspace_dir, path)?;
-        let content = tokio::fs::read_to_string(&resolved)
-            .await
-            .map_err(|e| AgentError::ExecutionFailed(format!("failed to read '{}': {e}", path)))?;
+        #[cfg(unix)]
+        let content = {
+            let resolved = super::safe_write::resolve(&ctx.workspace_dir, path)?;
+            let opened = super::safe_write::open_for_read(&resolved)?;
+            let mut file = tokio::fs::File::from_std(opened);
+            let mut content = String::new();
+            file.read_to_string(&mut content).await.map_err(|e| {
+                AgentError::ExecutionFailed(format!("failed to read '{}': {e}", path))
+            })?;
+            content
+        };
+        #[cfg(not(unix))]
+        let content = {
+            let resolved = resolve_workspace_path(&ctx.workspace_dir, path)?;
+            tokio::fs::read_to_string(&resolved).await.map_err(|e| {
+                AgentError::ExecutionFailed(format!("failed to read '{}': {e}", path))
+            })?
+        };
 
         let start_line = params
             .get("start_line")
