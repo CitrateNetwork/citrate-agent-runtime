@@ -755,9 +755,36 @@ async fn every_known_key_is_accepted() {
         serde_json::json!({
             "maxSteps": 8, "maxTokens": 512, "maxToolCallsPerStep": 4, "maxToolsPerRequest": 16,
             "contextTokens": 8192, "hicAware": true, "unattended": true, "projectRoots": [],
-            "toolSets": ["web_search"], "promptSnapshot": false
+            "toolSets": ["web_search"], "promptSnapshot": false,
+            "capsuleSandbox": null, "persona": null, "customPersona": null,
+            "autoApproveOptIns": [], "hicPolicy": null, "history": [], "branchOf": []
         }),
     );
+    // Keep this list complete with CreateSessionReq. A new field must update the
+    // wire-compatibility test before it can silently reach an older sidecar.
+    let expected: std::collections::BTreeSet<&str> = [
+        "model", "systemPrompt", "llm", "tools", "maxSteps", "maxTokens",
+        "maxToolCallsPerStep", "maxToolsPerRequest", "contextTokens", "hicAware",
+        "grants", "capsuleSandbox", "unattended", "persona", "customPersona",
+        "projectRoots", "autoApproveOptIns", "hicPolicy", "toolSets",
+        "promptSnapshot", "history", "branchOf",
+    ].into_iter().collect();
+    let actual: std::collections::BTreeSet<&str> = b
+        .as_object().expect("session body")
+        .keys().map(String::as_str).collect();
+    assert_eq!(actual, expected, "the test must exercise every known wire key");
+    // Exhaustive destructuring makes any future CreateSessionReq field a compile
+    // error here until the wire-key list and route test are updated together.
+    let req: sessions::CreateSessionReq =
+        serde_json::from_value(b.clone()).expect("all known keys deserialize");
+    let sessions::CreateSessionReq {
+        model: _, system_prompt: _, llm: _, tools: _, max_steps: _,
+        max_tokens: _, max_tool_calls_per_step: _, max_tools_per_request: _,
+        context_tokens: _, hic_aware: _, grants: _, capsule_sandbox: _,
+        unattended: _, persona: _, custom_persona: _, project_roots: _,
+        auto_approve_opt_ins: _, hic_policy: _, tool_sets: _, prompt_snapshot: _,
+        history: _, branch_of: _,
+    } = req;
     let (status, v) = open(&st, b).await;
     assert_eq!(status, StatusCode::CREATED, "{v}");
 }
