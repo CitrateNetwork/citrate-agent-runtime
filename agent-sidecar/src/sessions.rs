@@ -1012,7 +1012,14 @@ impl Session {
     /// HUP-S2.1: replace the grant set. A refused document leaves the session with no grants.
     pub fn replace_grants(&self, doc: &serde_json::Value) -> Result<GrantSummary, SessionError> {
         let g = self.grants.as_ref().ok_or(SessionError::NoGrants)?;
-        g.replace(doc).map_err(SessionError::Invalid)
+        let summary = g.replace(doc).map_err(SessionError::Invalid)?;
+        // #169: Revoke stops the next action (the grants are checked again at every call) and the
+        // one already running: a command whose folder the new document no longer grants for
+        // writing is cancelled, and the runner kills its whole process tree.
+        if let Some(shell) = &self.shell {
+            shell.cancel_runs_outside_grants();
+        }
+        Ok(summary)
     }
 }
 

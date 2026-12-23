@@ -7,7 +7,7 @@
 
 use citrate_agent_shell::sandbox::{SandboxMode, SandboxPolicy, SandboxSummary};
 use citrate_agent_shell::{
-    Allowlist, ArgPolicy, RunReport, RunRequest, ShellError, ShellPolicy, ShellRunner,
+    Allowlist, ArgPolicy, CancelToken, RunReport, RunRequest, ShellError, ShellPolicy, ShellRunner,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -154,6 +154,60 @@ fn a_system_program_resolves_runs_and_reports() {
         .to_ascii_lowercase()
         .ends_with("\\system32\\hostname.exe"));
     assert!(!r.stdout.trim().is_empty());
+}
+
+/// #169: a command that is already running is stopped by cancelling its token from another
+/// thread — the Job Object is terminated (as at a timeout) and the report says `cancelled`, never
+/// `timed_out`, long before the command would have finished. This is the Windows half of
+/// `tests/cancel.rs` (which is Unix-only because it runs real Unix binaries).
+#[test]
+fn cancel_terminates_the_job_and_reports_it() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let token = CancelToken::new();
+    let canceller = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            token.cancel();
+        })
+    };
+    let t = Instant::now();
+    let r = runner()
+        .run_with_cancel(
+            &req("ping", &["-n", "60", "127.0.0.1"], d.path()).timeout(Duration::from_secs(120)),
+            &token,
+        )
+        .expect("run");
+    canceller.join().expect("canceller");
+    assert!(r.cancelled, "the running command was not cancelled: {r:?}");
+    assert!(!r.timed_out, "a cancel is not a timeout: {r:?}");
+    assert!(!r.passed(), "{r:?}");
+    assert_eq!(r.exit_code, Some(1), "TerminateJobObject exit code: {r:?}");
+    assert_eq!(r.signal, None, "Windows has no signals");
+    assert!(r.cleanup_error.is_none(), "{r:?}");
+    assert!(
+        t.elapsed() < Duration::from_secs(20),
+        "the run took {:?}: the command was not stopped when it was cancelled",
+        t.elapsed()
+    );
+}
+
+/// #169: a token that is already cancelled starts nothing at all (no Job Object, no process),
+/// and says so as `Cancelled`.
+#[test]
+fn a_cancelled_token_starts_nothing() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let token = CancelToken::new();
+    token.cancel();
+    let t = Instant::now();
+    let err = runner()
+        .run_with_cancel(&req("hostname", &[], d.path()), &token)
+        .expect_err("nothing runs");
+    assert!(
+        matches!(err, ShellError::Cancelled { .. }),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
 #[test]
