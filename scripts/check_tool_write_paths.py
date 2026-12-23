@@ -42,31 +42,102 @@ SCRATCH_MARKER = re.compile(r"//\s*scratch-path-ok:\s*\S")
 TEST_ATTR = re.compile(r"^\s*#\[cfg\((?:test|all\(test\b[^\]]*)\)\]")
 
 
+def code_lines(lines):
+    """Mask Rust comments and literals while retaining source line positions."""
+    block = 0
+    raw_end = None
+    quoted = None
+    for line in lines:
+        out = list(line)
+        i = 0
+        while i < len(line):
+            if raw_end is not None:
+                end = line.find(raw_end, i)
+                stop = len(line) if end < 0 else end + len(raw_end)
+                out[i:stop] = " " * (stop - i)
+                i = stop
+                if end >= 0:
+                    raw_end = None
+                continue
+            if block:
+                if line.startswith("/*", i):
+                    block += 1
+                    out[i:i+2] = "  "
+                    i += 2
+                elif line.startswith("*/", i):
+                    block -= 1
+                    out[i:i+2] = "  "
+                    i += 2
+                else:
+                    out[i] = " "
+                    i += 1
+                continue
+            if quoted:
+                out[i] = " "
+                if line[i] == "\\":
+                    if i + 1 < len(line):
+                        out[i+1] = " "
+                    i += 2
+                else:
+                    if line[i] == quoted:
+                        quoted = None
+                    i += 1
+                continue
+            if line.startswith("//", i):
+                out[i:] = " " * (len(line) - i)
+                break
+            if line.startswith("/*", i):
+                block = 1
+                out[i:i+2] = "  "
+                i += 2
+                continue
+            raw = re.match(r'(?:b)?r(#{0,255})"', line[i:])
+            if raw:
+                raw_end = '"' + raw.group(1)
+                stop = i + len(raw.group(0))
+                out[i:stop] = " " * (stop - i)
+                i = stop
+                continue
+            if line[i] == '"':
+                quoted = '"'
+                out[i] = " "
+                i += 1
+                continue
+            if line[i] == "'":
+                # Rust lifetimes have no closing quote; char literals do.
+                char = re.match(r"'(?:\\.|[^'\\])'", line[i:])
+                if char:
+                    stop = i + len(char.group(0))
+                    out[i:stop] = " " * (stop - i)
+                    i = stop
+                    continue
+            i += 1
+        yield ''.join(out)
+
+
 def non_test_lines(lines):
-    """Yield (index, line) for lines outside `#[cfg(test)]` items."""
+    """Yield (index, source, code) outside cfg(test) items."""
     skipping = False
     depth = 0
     opened = False
-    for i, line in enumerate(lines):
-        if not skipping and TEST_ATTR.match(line):
+    for i, (line, code) in enumerate(zip(lines, code_lines(lines))):
+        if not skipping and TEST_ATTR.match(code):
             skipping, depth, opened = True, 0, False
             continue
         if skipping:
-            code = line.split("//", 1)[0]
             depth += code.count("{") - code.count("}")
             opened = opened or "{" in code
             if (opened and depth <= 0) or (not opened and code.rstrip().endswith(";")):
                 skipping = False
             continue
-        yield i, line
+        yield i, line, code
 
 
 def scan_text(text, pattern=PATTERN, marker=MARKER):
-    """Return 1-based line numbers of unmarked matches of `pattern` in non-test code."""
+    """Return 1-based line numbers of unmarked matches in non-test code."""
     lines = text.splitlines()
     hits = []
-    for i, line in non_test_lines(lines):
-        code = line.split("//", 1)[0]
+    for i, line, code in non_test_lines(lines):
         if not pattern.search(code):
             continue
         if marker.search(line) or (i > 0 and marker.search(lines[i - 1])):
@@ -102,6 +173,18 @@ def self_test():
     assert scan_text(test_mod) == [9], "test items are skipped; code after them is still scanned"
     test_fn = "#[cfg(test)]\nfn t() { std::fs::write(p, b\"x\").unwrap(); }\nstd::fs::write(q, b\"y\")?;\n"
     assert scan_text(test_fn) == [3], "a one-line test item ends at its closing brace"
+    string_brace = (
+        '#[cfg(test)]\nfn t() { let open = "{"; }\n'
+        'fn live(p: &Path) { std::fs::write(p, b"x")?; }\n'
+    )
+    assert scan_text(string_brace) == [3], "a brace in a test string must not hide production writes"
+    char_brace = (
+        "#[cfg(test)]\nfn t() { let open = '{'; }\n"
+        "fn live(p: &Path) { std::fs::write(p, b\"x\")?; }\n"
+    )
+    assert scan_text(char_brace) == [3], "a brace in a test char must not hide production writes"
+    url_before_write = 'fn live(p: &Path) { let url = "https://example"; std::fs::write(p, b"x")?; }\n'
+    assert scan_text(url_before_write) == [1], "a slash in a string must not hide a later write"
     test_use = "#[cfg(test)]\nuse std::fs::write;\nstd::fs::write(q, b\"y\")?;\n"
     assert scan_text(test_use) == [3], "a test-only `use` ends at its semicolon"
     old_scratch = (
