@@ -1061,6 +1061,50 @@ fn a_command_past_its_timeout_is_killed_and_reported() {
     assert_eq!(env.run.unwrap()["timed_out"], true);
 }
 
+/// #169: **Stop cancels a command that is already running.** The command writes a marker (so the
+/// test knows it started) and then sleeps far past the test's patience. The session's Stop is
+/// latched while it runs: the run must end at once with `cancelled: true`, not when the command
+/// would have finished, and `passed()` must be false.
+#[test]
+fn a_session_stop_cancels_the_running_command() {
+    let fx = Fx::new();
+    let s = session(&fx, &cfg_open());
+    let approvals = s.approvals().clone();
+    let stop = StopFlag::default();
+    let marker = fx.proj().join("started");
+    let h = spawn(
+        s.host(TaintState::default(), stop.clone(), false),
+        call(
+            "c1",
+            &["sh", "-c", "echo started > started; exec sleep 30"],
+            &fx.proj(),
+        ),
+    );
+    let p = wait_pending(&approvals);
+    approvals.decide(&p.id, true, &p.argv, &p.cwd).unwrap();
+    for _ in 0..500 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.exists(), "the approved command never started");
+    let stopped = std::time::Instant::now();
+    stop.stop();
+    let out = h.join().unwrap();
+    assert!(
+        stopped.elapsed() < Duration::from_secs(10),
+        "Stop did not cancel the running command: it kept running for {:?} after Stop",
+        stopped.elapsed()
+    );
+    let env = envelope(&out);
+    assert_eq!(
+        env.run.as_ref().expect("run facts")["cancelled"],
+        true,
+        "{env:?}"
+    );
+}
+
 #[test]
 fn output_is_capped() {
     let fx = Fx::new();
@@ -1516,4 +1560,85 @@ async fn shell_run_decisions_are_recorded_for_the_anchor() {
     assert_eq!(decisions[1].1, Decision::Approved);
     assert_eq!(outcome(decisions[1].0), Some(Outcome::Completed));
     assert_eq!(decisions[2].1, Decision::Denied);
+}
+
+/// #169: **Revoke cancels a command that is already running.** A session runs a command in a
+/// granted folder; the document is then replaced, exactly as core does when the member revokes,
+/// with one that no longer covers that folder. The run must end at once with `cancelled: true`
+/// instead of finishing first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_grant_cancels_the_running_command() {
+    let fx = Fx::new();
+    let mgr = manager(
+        &fx,
+        vec![
+            AssistantTurn::tools(vec![call(
+                "call_0",
+                &["sh", "-c", "echo started > started; exec sleep 30"],
+                &fx.proj(),
+            )]),
+            AssistantTurn::text("Done."),
+        ],
+        Some(cfg_open()),
+    );
+    let id = mgr.create(create_req(Some(fx.rw_doc()), false)).unwrap();
+    mgr.send(&id, "run it".into(), None).unwrap();
+    let s = mgr.get(&id).unwrap();
+    let mut pending = None;
+    for _ in 0..500 {
+        pending = s.shell_pending().unwrap_or_default().into_iter().next();
+        if pending.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let p = pending.expect("no pending shell_run");
+    s.shell_decide(&p.id, true, &p.argv, &p.cwd).unwrap();
+    let marker = fx.proj().join("started");
+    for _ in 0..500 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(marker.exists(), "the approved command never started");
+
+    // The revoke: the project folder is no longer granted, so the running command is cancelled.
+    let revoked = fx.doc_with(vec![
+        GrantRequest::folder(fx.other(), Access::Read, MEMBER, "look"),
+        GrantRequest::folder(fx.other(), Access::Write, MEMBER, "look"),
+    ]);
+    let revoked_at = std::time::Instant::now();
+    s.replace_grants(&revoked).expect("the revoke is accepted");
+
+    let mut result = serde_json::Value::Null;
+    for _ in 0..500 {
+        if let Some(e) = s
+            .events_after(0)
+            .events
+            .iter()
+            .map(|e| serde_json::to_value(&e.event).unwrap())
+            .find(|e| e["type"] == "tool_result")
+        {
+            result = e;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        revoked_at.elapsed() < Duration::from_secs(10),
+        "Revoke did not cancel the running command: it kept running for {:?} after the revoke",
+        revoked_at.elapsed()
+    );
+    let env = ToolchainEnvelope::from_content(
+        result["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no tool result: {result}")),
+    )
+    .expect("envelope");
+    assert_eq!(
+        env.run.as_ref().expect("run facts")["cancelled"],
+        true,
+        "{env:?}"
+    );
 }

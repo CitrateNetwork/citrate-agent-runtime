@@ -35,7 +35,11 @@
 //!    waits (owner decision D6: parked, not declined) until the member answers.
 //! 4. **Runs in the OS sandbox**, after the grant check is repeated: no network, writes only in
 //!    the grant's folder and a scratch HOME, a wall-clock timeout that kills the process group,
-//!    and stdout/stderr captured up to [`OUTPUT_CAP`] bytes each.
+//!    and stdout/stderr captured up to [`OUTPUT_CAP`] bytes each. A command that is already
+//!    running is stopped by the member's **Stop** (the session's stop flag, watched while the run
+//!    blocks, [#169]) and by a **revoked grant** (a run whose folder the live grants no longer
+//!    cover), through [`citrate_agent_shell::ShellRunner::run_with_cancel`]: the whole process
+//!    tree is killed exactly as at a timeout and the report says `cancelled`.
 //! 5. **Reports** a toolchain envelope (`tool: "shell_run"`) with the run facts, the captured
 //!    output and the sandbox; citrate-core adds it to the Activity monitor. The output is
 //!    untrusted, so it taints the session (and every later effectful call then needs a card).
@@ -43,6 +47,7 @@
 //! Keyless: nothing here holds a key or signs (Rule 3).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,7 +61,7 @@ use citrate_agent_loop::{
 };
 use citrate_agent_shell::sandbox::{SandboxMode, SandboxPolicy, SandboxSummary};
 use citrate_agent_shell::{
-    Allowlist, RunPlan, RunReport, RunRequest, ShellError, ShellPolicy, ShellRunner,
+    Allowlist, CancelToken, RunPlan, RunReport, RunRequest, ShellError, ShellPolicy, ShellRunner,
 };
 
 pub const SHELL_RUN_TOOL: &str = "shell_run";
@@ -346,6 +351,107 @@ impl ShellApprovals {
     }
 }
 
+/// The longest the stop watcher sleeps between looks at the session's stop flag, well inside the
+/// runner's own 25 ms poll, so a Stop reaches a running command in tens of milliseconds.
+const STOP_POLL: Duration = Duration::from_millis(10);
+
+/// One command this session is running now.
+struct RunningRun {
+    id: u64,
+    /// The folder it runs in (a revoked grant is matched against it).
+    cwd: PathBuf,
+    cancel: CancelToken,
+}
+
+/// The commands a session is running now, so a Stop or a revoked grant reaches one that is
+/// already under way, not only the next one. The shell runner kills the whole process tree of a
+/// cancelled run, exactly as it does at a timeout ([`ShellRunner::run_with_cancel`]).
+#[derive(Default)]
+pub struct RunningRuns {
+    next: AtomicU64,
+    runs: Mutex<Vec<RunningRun>>,
+}
+
+impl RunningRuns {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<RunningRun>> {
+        self.runs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Register a run in `cwd`; the id names it to [`Self::finish`], the token stops it.
+    fn start(&self, cwd: &Path) -> (u64, CancelToken) {
+        let cancel = CancelToken::new();
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lock().push(RunningRun {
+            id,
+            cwd: cwd.to_path_buf(),
+            cancel: cancel.clone(),
+        });
+        (id, cancel)
+    }
+
+    fn finish(&self, id: u64) {
+        self.lock().retain(|r| r.id != id);
+    }
+
+    /// How many commands are running now.
+    pub fn count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Cancel every command whose folder `still_granted` no longer covers (a revoked grant);
+    /// returns how many were asked to stop.
+    pub fn cancel_outside(&self, still_granted: impl Fn(&Path) -> bool) -> usize {
+        let g = self.lock();
+        let mut n = 0;
+        for r in g.iter() {
+            if !still_granted(&r.cwd) {
+                r.cancel.cancel();
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// Watches a session's Stop on its own thread while one command runs, cancelling the command's
+/// [`CancelToken`] when the flag turns. Dropping it stops the watcher and joins it, so no thread
+/// outlives the run (not even on an unwind).
+struct StopWatch {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StopWatch {
+    fn new(stop: StopFlag, token: CancelToken) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let (stop, done, token) = (stop, done.clone(), token);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if stop.is_stopped() {
+                        token.cancel();
+                        return;
+                    }
+                    std::thread::sleep(STOP_POLL);
+                }
+            })
+        };
+        StopWatch {
+            done,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StopWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------
 // Per session
 // ------------------------------------------------------------------------------------------
@@ -357,6 +463,10 @@ pub struct ShellRunSession {
     /// HGW-5: the runner for auto-approved commands: same policy, but a run may write only the
     /// project root that holds its folder (and is refused outside a project).
     auto_runner: Arc<ShellRunner>,
+    /// The grants a running command is re-checked against when the member revokes one.
+    grants: Arc<SessionGrants>,
+    /// #169: the commands running now (a Stop or a revoke cancels one already under way).
+    runs: Arc<RunningRuns>,
     auto_approve: Option<Arc<crate::auto_approve::AutoApproveList>>,
     /// V1: the projects where the member turned opt-in rules on.
     opt_ins: Arc<crate::auto_approve::ProjectOptIns>,
@@ -385,12 +495,15 @@ impl ShellRunSession {
                 .map(|root| vec![root])
                 .ok_or_else(|| "the folder is not inside a project".to_string())
         });
+        let g2 = grants.clone();
         let runner = ShellRunner::with_scope(policy, move |cwd: &Path| {
-            grants.shell_scope(cwd).map(|(_, root)| vec![root])
+            g2.shell_scope(cwd).map(|(_, root)| vec![root])
         });
         Ok(ShellRunSession {
             runner: Arc::new(runner),
             auto_runner: Arc::new(auto_runner),
+            grants,
+            runs: Arc::new(RunningRuns::default()),
             auto_approve: cfg.auto_approve.clone(),
             opt_ins: Arc::new(crate::auto_approve::ProjectOptIns::default()),
             auto_allowed: true,
@@ -435,6 +548,14 @@ impl ShellRunSession {
         &self.approvals
     }
 
+    /// #169: Revoke. Grants are checked again at every call, but a command already running keeps
+    /// running; this cancels every run whose folder the live grants no longer cover for writing,
+    /// killing its whole process tree. Returns how many runs were cancelled.
+    pub fn cancel_runs_outside_grants(&self) -> usize {
+        self.runs
+            .cancel_outside(|cwd| self.grants.shell_scope(cwd).is_ok())
+    }
+
     /// The host for one turn of the session. `hic_aware`: the session was opened by an app that
     /// always puts a `hic: "required"` card in front of a person, so a tainted session may still
     /// ask; without it a tainted session's commands are declined.
@@ -442,6 +563,7 @@ impl ShellRunSession {
         ShellRunHost {
             runner: self.runner.clone(),
             auto_runner: self.auto_runner.clone(),
+            runs: self.runs.clone(),
             auto_approve: self.auto_approve.clone().filter(|_| self.auto_allowed),
             opt_ins: self.opt_ins.clone(),
             records: self.records.clone(),
@@ -459,6 +581,8 @@ impl ShellRunSession {
 pub struct ShellRunHost {
     runner: Arc<ShellRunner>,
     auto_runner: Arc<ShellRunner>,
+    /// #169: the session's running commands (shared with [`ShellRunSession`]).
+    runs: Arc<RunningRuns>,
     auto_approve: Option<Arc<crate::auto_approve::AutoApproveList>>,
     opt_ins: Arc<crate::auto_approve::ProjectOptIns>,
     records: Option<Arc<citrate_agent_records::DecisionLog>>,
@@ -600,6 +724,7 @@ fn report(argv: &[String], r: &RunReport, released: &Released<'_>) -> ToolOutcom
         "exit_code": r.exit_code,
         "signal": r.signal,
         "timed_out": r.timed_out,
+        "cancelled": r.cancelled,
         "timeout_ms": r.timeout_ms,
         "duration_ms": r.duration_ms,
         "stdout": r.stdout,
@@ -669,6 +794,24 @@ fn report(argv: &[String], r: &RunReport, released: &Released<'_>) -> ToolOutcom
             .to_content(),
         );
     }
+    // #169: Stop or Revoke ended it while it ran; the whole process tree was killed exactly as
+    // at a timeout. The run facts carry `cancelled: true` and the summary says why. (No
+    // `RunStatus` variant of its own: the envelope's status is a wire vocabulary shared with
+    // citrate-core, so a new one is a separate, coordinated change.)
+    if r.cancelled {
+        return ToolOutcome::Error(
+            ToolchainEnvelope::not_run(
+                SHELL_RUN_TOOL,
+                RunStatus::Failed,
+                format!(
+                    "{} was cancelled by the member's Stop or a revoked grant after {} ms and its process tree was killed ({isolation}); it did not finish. Do not retry it unless the member asks",
+                    r.program, r.duration_ms
+                ),
+            )
+            .with_run(facts)
+            .to_content(),
+        );
+    }
     let ended = match (r.exit_code, r.signal) {
         (Some(c), _) => format!("exited with code {c}"),
         (None, Some(s)) => format!("was ended by signal {s}"),
@@ -708,6 +851,30 @@ fn report(argv: &[String], r: &RunReport, released: &Released<'_>) -> ToolOutcom
 }
 
 impl ShellRunHost {
+    /// #169: run `req`, stoppable from another thread. The runner polls a [`CancelToken`]; this
+    /// watches the session's Stop on its own thread and cancels the token, so a command already
+    /// running is killed (whole process tree, as at a timeout) instead of finishing first. The
+    /// token is registered in the session's [`RunningRuns`] for the length of the run, so a
+    /// revoked grant reaches it the same way. The watcher is joined before returning: no thread
+    /// outlives the run.
+    fn run_cancellable(
+        &self,
+        runner: &ShellRunner,
+        req: &RunRequest,
+    ) -> Result<RunReport, ShellError> {
+        if self.stop.is_stopped() {
+            return Err(ShellError::Cancelled {
+                program: req.program.clone(),
+            });
+        }
+        let (id, cancel) = self.runs.start(&req.cwd);
+        let watch = StopWatch::new(self.stop.clone(), cancel.clone());
+        let out = runner.run_with_cancel(req, &cancel);
+        self.runs.finish(id);
+        drop(watch);
+        out
+    }
+
     /// Validate, ask the member (with the taint reason when there is one), re-check, run.
     fn ask_and_run(&self, call: &ToolCall, hic_reason: Option<&str>) -> ToolOutcome {
         if call.name != SHELL_RUN_TOOL {
@@ -772,7 +939,7 @@ impl ShellRunHost {
                 "what would run changed after the member approved it, so nothing ran",
             );
         }
-        match self.runner.run(&req) {
+        match self.run_cancellable(&self.runner, &req) {
             Ok(r) => report(&proposal.argv, &r, &Released::Member),
             Err(e) => refusal_for(&e),
         }
@@ -817,7 +984,7 @@ impl ShellRunHost {
             },
             None => None,
         };
-        let out = match self.auto_runner.run(req) {
+        let out = match self.run_cancellable(&self.auto_runner, req) {
             // The output of a listed command run this way derives from the project's own files
             // (no network, writes only in the project, an untainted session), like a folder-grant
             // file read: it is vouched for and does not taint. Errors keep the tool's annotation.
@@ -934,6 +1101,28 @@ mod tests {
         let many: Vec<String> = (0..MAX_ARGV).map(|_| "y".repeat(MAX_ARG_BYTES)).collect();
         let raw = serde_json::json!({"argv": many, "cwd": "/p"}).to_string();
         assert!(parse(&raw).is_err(), "total argv bytes are bounded too");
+    }
+
+    /// #169: the run bookkeeping a Stop and a revoke walk: a run is listed while it runs, its id
+    /// removes exactly itself, and a cancel reaches only the runs outside the live grants.
+    #[test]
+    fn running_runs_register_cancel_and_deregister() {
+        let runs = RunningRuns::default();
+        let (a, token_a) = runs.start(Path::new("/work/proj"));
+        let (b, token_b) = runs.start(Path::new("/work/other"));
+        assert_eq!(runs.count(), 2);
+        assert!(!token_a.is_cancelled() && !token_b.is_cancelled());
+
+        // Only the run outside the live grants is cancelled.
+        let n = runs.cancel_outside(|cwd| cwd.starts_with("/work/proj"));
+        assert_eq!(n, 1);
+        assert!(!token_a.is_cancelled());
+        assert!(token_b.is_cancelled());
+
+        runs.finish(a);
+        assert_eq!(runs.count(), 1);
+        runs.finish(b);
+        assert_eq!(runs.count(), 0);
     }
 
     #[test]
