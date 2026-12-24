@@ -37,9 +37,11 @@
 //! lexically before resolution. The existing part of the result
 //! is then passed through `std::fs::canonicalize` only to pick up the
 //! on-disk spelling on case-insensitive volumes, and the guard is asked
-//! again about that spelling; the two must agree exactly or the check fails
-//! closed. Grant roots are stored in the same canonical form, so a root
-//! later swapped for a symlink grants nothing new.
+//! again about that spelling. The two answers must agree or the check fails
+//! closed; on Windows only separator spelling may differ, after persisted
+//! roots have been validated as slash-free VerbatimDisk or VerbatimUNC paths.
+//! The verified on-disk spelling is used for containment and stored for grant
+//! roots, so a root later swapped for a symlink grants nothing new.
 //!
 //! ## Caller contract
 //!
@@ -60,6 +62,10 @@
 use citrate_agent_guard::{check_path, Denied, GuardContext};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 
 pub use citrate_agent_guard::CanonicalPath;
@@ -515,9 +521,9 @@ impl FolderGrants {
         let ctx = folders
             .iter()
             .fold(self.guard_ctx(), |c, g| c.with_project_root(&g.root));
-        let canonical = resolve_checked(path, &ctx)?;
-        if let Some(g) = most_specific(&folders, canonical.as_path()) {
-            return Ok((canonical, g.id.clone()));
+        let resolved = resolve_checked(path, &ctx)?;
+        if let Some(g) = most_specific(&folders, &resolved.spelled) {
+            return Ok((resolved.checked, g.id.clone()));
         }
 
         // Phase 2: full access (read-only by construction). No project
@@ -526,15 +532,15 @@ impl FolderGrants {
         if full.is_empty() {
             return Err(DenialReason::NoGrant {
                 op,
-                path: canonical.into_path_buf(),
+                path: resolved.spelled,
             });
         }
-        let canonical = resolve_checked(path, &self.guard_ctx())?;
-        match most_specific(&full, canonical.as_path()) {
-            Some(g) => Ok((canonical, g.id.clone())),
+        let resolved = resolve_checked(path, &self.guard_ctx())?;
+        match most_specific(&full, &resolved.spelled) {
+            Some(g) => Ok((resolved.checked, g.id.clone())),
             None => Err(DenialReason::NoGrant {
                 op,
-                path: canonical.into_path_buf(),
+                path: resolved.spelled,
             }),
         }
     }
@@ -546,7 +552,7 @@ impl FolderGrants {
                 DenialReason::DenyList(d) => GrantError::RootDenied(d),
                 other => GrantError::RootUnresolvable(other.to_string()),
             })?
-            .into_path_buf();
+            .spelled;
         if !spelled.is_dir() {
             return Err(GrantError::RootNotADirectory(spelled));
         }
@@ -572,11 +578,7 @@ impl FolderGrants {
             if !seen.insert(n) {
                 return bad(format!("duplicate id {}", g.id));
             }
-            let plain = g
-                .root
-                .components()
-                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
-            if !g.root.has_root() || !plain {
+            if !persisted_root_is_structurally_canonical(&g.root) {
                 return bad(format!(
                     "{}: root {} is not absolute and normalized",
                     g.id,
@@ -614,20 +616,146 @@ impl FolderGrants {
     }
 }
 
+fn persisted_root_is_structurally_canonical(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        const BACKSLASH: u16 = b'\\' as u16;
+        const FORWARD_SLASH: u16 = b'/' as u16;
+        const NUL: u16 = 0;
+
+        let raw: Vec<u16> = root.as_os_str().encode_wide().collect();
+        if raw.iter().any(|unit| matches!(*unit, FORWARD_SLASH | NUL))
+            || char::decode_utf16(raw.iter().copied()).any(|unit| unit.is_err())
+        {
+            return false;
+        }
+
+        let mut components = root.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return false;
+        };
+        let mut reconstructed = Vec::with_capacity(raw.len());
+        match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => {
+                reconstructed.extend_from_slice(&[
+                    BACKSLASH,
+                    BACKSLASH,
+                    b'?' as u16,
+                    BACKSLASH,
+                    drive as u16,
+                    b':' as u16,
+                ]);
+                if !matches!(components.next(), Some(Component::RootDir)) {
+                    return false;
+                }
+                reconstructed.push(BACKSLASH);
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                let server: Vec<u16> = server.encode_wide().collect();
+                let share: Vec<u16> = share.encode_wide().collect();
+                let valid_field = |field: &[u16]| {
+                    !field.is_empty()
+                        && field != [b'.' as u16]
+                        && field != [b'.' as u16, b'.' as u16]
+                };
+                if !valid_field(&server) || !valid_field(&share) {
+                    return false;
+                }
+                reconstructed.extend_from_slice(&[
+                    BACKSLASH,
+                    BACKSLASH,
+                    b'?' as u16,
+                    BACKSLASH,
+                    b'U' as u16,
+                    b'N' as u16,
+                    b'C' as u16,
+                    BACKSLASH,
+                ]);
+                reconstructed.extend_from_slice(&server);
+                reconstructed.push(BACKSLASH);
+                reconstructed.extend_from_slice(&share);
+
+                match components.next() {
+                    Some(Component::RootDir) => reconstructed.push(BACKSLASH),
+                    None => return raw == reconstructed,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+
+        let mut first = true;
+        for component in components {
+            let Component::Normal(name) = component else {
+                return false;
+            };
+            if !first {
+                reconstructed.push(BACKSLASH);
+            }
+            reconstructed.extend(name.encode_wide());
+            first = false;
+        }
+
+        raw == reconstructed
+    }
+
+    #[cfg(not(windows))]
+    {
+        root.is_absolute()
+            && root
+                .components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    }
+}
+
+/// The guard rewrites Windows separators before walking, while
+/// `canonicalize` returns backslashes. Treat only those separator spellings
+/// as equivalent; every other code unit must still match.
+fn same_resolved_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fn normalize_separator(unit: u16) -> u16 {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        }
+
+        left.as_os_str()
+            .encode_wide()
+            .map(normalize_separator)
+            .eq(right.as_os_str().encode_wide().map(normalize_separator))
+    }
+
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+struct ResolvedPath {
+    checked: CanonicalPath,
+    spelled: PathBuf,
+}
+
 /// The deny list on the kernel-style resolution of the request, then the
-/// on-disk spelling, then the guard again on that exact spelling; the two
-/// answers must agree.
-fn resolve_checked(path: &Path, ctx: &GuardContext) -> Result<CanonicalPath, DenialReason> {
+/// on-disk spelling, then the guard again on that spelling; the two answers
+/// must agree, apart from Windows separator spelling.
+fn resolve_checked(path: &Path, ctx: &GuardContext) -> Result<ResolvedPath, DenialReason> {
     let resolved = check_path(path, ctx).map_err(DenialReason::DenyList)?;
     let spelled = on_disk_spelling(resolved.as_path()).map_err(DenialReason::Unresolvable)?;
     let canonical = check_path(&spelled, ctx).map_err(DenialReason::DenyList)?;
-    if canonical.as_path() != spelled {
+    if !same_resolved_path(canonical.as_path(), &spelled) {
         return Err(DenialReason::Unresolvable(format!(
             "{} resolved differently on a second look",
             path.display()
         )));
     }
-    Ok(canonical)
+    Ok(ResolvedPath {
+        checked: canonical,
+        spelled,
+    })
 }
 
 /// The covering grant with the deepest root.
@@ -717,5 +845,36 @@ mod tests {
         assert!(g.is_active(u64::MAX));
         g.revoked_at = Some(11);
         assert!(!g.is_active(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persisted_root_structure_accepts_canonical_windows_roots() {
+        for root in [
+            Path::new(r"\\?\C:\"),
+            Path::new(r"\\?\C:\folder\child"),
+            Path::new(r"\\?\UNC\server\share"),
+            Path::new(r"\\?\UNC\server\share\"),
+            Path::new(r"\\?\UNC\server\share\folder\child"),
+        ] {
+            assert!(
+                persisted_root_is_structurally_canonical(root),
+                "expected a canonical persisted root: {}",
+                root.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_second_look_comparison_is_case_sensitive() {
+        assert!(same_resolved_path(
+            Path::new(r"//?/C:/Project/src/main.rs"),
+            Path::new(r"\\?\C:\Project\src\main.rs")
+        ));
+        assert!(!same_resolved_path(
+            Path::new(r"//?/C:/project/src/main.rs"),
+            Path::new(r"\\?\C:\Project\src\main.rs")
+        ));
     }
 }

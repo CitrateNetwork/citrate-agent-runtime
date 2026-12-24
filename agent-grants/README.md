@@ -81,7 +81,7 @@ A grant is `(root, access, scope, expiry, granted_by, reason)`, stored as a
 | Field | Meaning |
 |---|---|
 | `kind` | `folder`, or `full_access` (the 24 h toggle) |
-| `root` | Absolute, canonical folder (symlinks resolved, on-disk spelling) as of the grant |
+| `root` | Absolute, canonical folder (symlinks resolved, on-disk spelling) as of the grant. On Windows this is a slash-free VerbatimDisk or VerbatimUNC path |
 | `access` | `read` or `write`. Separate: a read grant never writes and a write grant never reads. A member who wants both grants both |
 | `scope` | `subtree` (the root and everything below) or `shallow` (the root and its direct entries) |
 | `expires_at` | Unix seconds; nothing is allowed at or after it. `null` means until revoked (folder grants only) |
@@ -112,9 +112,12 @@ Rules enforced when a grant is created **and** when stored grants are loaded:
    `link/..` is the parent of the link's target) and checks every location it
    visits against the deny list. The existing part of the result is put in
    its on-disk spelling (`std::fs::canonicalize`, which matters on
-   case-insensitive volumes) and checked again; the two answers must agree
-   exactly. If a live folder grant covers the result, it is allowed, reporting
-   the grant with the deepest root.
+   case-insensitive volumes) and checked again. The two answers must agree;
+   on Windows only slash/backslash spelling may differ, after persisted roots
+   have been validated as slash-free canonical paths. The verified on-disk
+   spelling is used for containment and stored for new roots. If a live folder
+   grant covers the result, it is allowed, reporting the grant with the
+   deepest root.
 2. **Full access.** Otherwise the live full-access grants for `op` (only ever
    `read`) are tried, with the guard re-run **without** project roots, so a
    `.env` file is never readable through full access.
@@ -185,6 +188,10 @@ Loading refuses the **whole** document on any broken rule (unknown version or
 field, duplicate id, id not below `next_id`, relative or non-normalized root,
 root in the deny list, write on `/`, empty member or reason, expiry not after
 grant time, full access that is writable, unbounded or longer than 24 h).
+Persisted Windows roots must retain canonical backslash spelling with a
+VerbatimDisk or VerbatimUNC prefix; ordinary, device-namespace, generic
+verbatim, mixed-separator and traversal-bearing forms are refused before the
+deny-list walk.
 Failing closed means a corrupted file grants nothing. Revoked and expired
 grants stay in the document for the Grants list; `list(now)` returns each with
 its status (`NotYetActive`, `Active`, `Expired`, `Revoked`) and
@@ -227,7 +234,13 @@ is point-in-time: re-check at use, which is cheap.
   hits, outside-grant hits, revoked/expired hits, allowed, allowed writes) is
   reached a minimum number of times, so it is not vacuous on case-sensitive
   disks. About 50 s per world in a debug build.
-- Unit tests (2): component-wise coverage and the half-open time window.
+- `tests/windows_persistence.rs` (3, Windows): canonical VerbatimDisk state
+  loading and boundaries, ordinary Disk grant creation persisting as a
+  slash-free VerbatimDisk root across reload, and structural rejection of
+  non-canonical Windows root forms.
+- Unit tests (4): component-wise coverage, the half-open time window,
+  synthetic VerbatimUNC structure, and separator-tolerant but case-sensitive
+  Windows second-look comparison.
 
 Rust mutants, each a single edit then restored (2026-10-01), each failing at
 least one test: lexical `..` before resolution; guard denial ignored; expiry
