@@ -77,12 +77,12 @@ jobs:
           bash scripts/semgrep/run-ar-b-046.sh
         continue-on-error: true
 
-  # citrate-core ships agent-sidecar on Windows (core#263/#266). agent-shell has real
-  # Windows code paths (Job Object process-tree kill, protected-DACL scratch dir, .exe
-  # resolution) whose tests only compile and run here; the release build is the exact
-  # command core's Windows pipeline runs.
+  # citrate-core ships agent-sidecar on Windows (core#263/#266). agent-shell and
+  # agent-grants have real Windows code paths (process isolation, path resolution and
+  # persisted-root validation) whose tests only compile and run here; the release build
+  # is the exact command core's Windows pipeline runs.
   windows:
-    name: Windows (agent-shell tests + agent-sidecar release build)
+    name: Windows (agent-shell + agent-grants tests, agent-sidecar release build)
     runs-on: windows-latest
     permissions:
       contents: read
@@ -104,6 +104,14 @@ jobs:
         env:
           CARGO_INCREMENTAL: 0
         run: cargo test -p citrate-agent-shell --locked
+
+      - name: cargo clippy (agent-grants, Windows)
+        run: cargo clippy -p citrate-agent-grants --all-targets --locked -- -D warnings
+
+      - name: cargo test (agent-grants, Windows)
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo test -p citrate-agent-grants --all-targets --locked
 
       - name: cargo build --release (agent-sidecar, x86_64-pc-windows-msvc)
         env:
